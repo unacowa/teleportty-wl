@@ -40,7 +40,8 @@ jobs:
         env:
           RELEASE_SIGNING_KEY: ${{ secrets.RELEASE_SIGNING_KEY }}
         run: |
-          test "$(zig-out/bin/teleportty-wl --version)" = "teleportty-wl $VERSION"
+          # (the version is printed on stderr)
+          test "$(zig-out/bin/teleportty-wl --version 2>&1)" = "teleportty-wl $VERSION"
           umask 077
           printf '%s\n' "$RELEASE_SIGNING_KEY" > "$RUNNER_TEMP/key.pem"
           tools/release-files.sh "$VERSION" zig-out/bin/teleportty-wl "$RUNNER_TEMP/key.pem" dist
