@@ -19,6 +19,6 @@ jobs:
           pacman -Syu --noconfirm --needed base-devel git zig rust wlroots0.20 wayland wayland-protocols libxkbcommon pixman fcft tllist curl
       - uses: actions/checkout@v5
       - name: Build
-        run: zig build -Doptimize=ReleaseSafe
+        run: zig build -Doptimize=ReleaseSafe -Dcpu=baseline
       - name: It starts
         run: zig-out/bin/teleportty-wl --version

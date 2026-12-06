@@ -34,7 +34,8 @@ jobs:
           echo "VERSION=$version" >> "$GITHUB_ENV"
 
       - name: Build
-        run: zig build -Doptimize=ReleaseSafe -Drelease=true
+        # -Dcpu=baseline: for any x86_64 machine, not only for ones like the one that builds
+        run: zig build -Doptimize=ReleaseSafe -Drelease=true -Dcpu=baseline
 
       - name: Sign
         env:
