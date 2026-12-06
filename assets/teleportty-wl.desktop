@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=teleportty-wl
+Comment=Terminal workspace: zmx sessions in tabs and splits
+Exec=@BIN@
+Icon=teleportty-wl
+Terminal=false
+Categories=System;TerminalEmulator;
+StartupNotify=false

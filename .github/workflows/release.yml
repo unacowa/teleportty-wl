@@ -1,0 +1,56 @@
+# A tag v1.2.3 builds the Linux executable, signs latest.json with the release
+# key, and publishes a release with the four files the installer and the
+# updater expect.
+#
+# Secret needed in the repository:
+#   RELEASE_SIGNING_KEY   the release key, as the PEM text of an Ed25519 private key
+#                         (its public half is `public_key` in src/update.zig)
+name: release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write   # to create the release
+
+jobs:
+  linux:
+    runs-on: ubuntu-latest
+    # wlroots 0.20 and Zig 0.17 are packages here; the executable then needs
+    # a distribution about as new as this one
+    container: archlinux:latest
+    steps:
+      - name: Build dependencies
+        run: |
+          pacman -Syu --noconfirm --needed base-devel git zig rust wlroots0.20 wayland wayland-protocols libxkbcommon pixman fcft tllist openssl github-cli curl
+
+      - uses: actions/checkout@v5
+
+      - name: The tag must be the version in the sources
+        run: |
+          version="${GITHUB_REF_NAME#v}"
+          grep -q "^const version = \"$version\"" src/main.zig
+          echo "VERSION=$version" >> "$GITHUB_ENV"
+
+      - name: Build
+        run: zig build -Doptimize=ReleaseSafe -Drelease=true
+
+      - name: Sign
+        env:
+          RELEASE_SIGNING_KEY: ${{ secrets.RELEASE_SIGNING_KEY }}
+        run: |
+          test "$(zig-out/bin/teleportty-wl --version)" = "teleportty-wl $VERSION"
+          umask 077
+          printf '%s\n' "$RELEASE_SIGNING_KEY" > "$RUNNER_TEMP/key.pem"
+          tools/release-files.sh "$VERSION" zig-out/bin/teleportty-wl "$RUNNER_TEMP/key.pem" dist
+          rm -f "$RUNNER_TEMP/key.pem"
+          cp install.sh dist/install.sh
+
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          git config --global --add safe.directory "$GITHUB_WORKSPACE"
+          gh release create "$GITHUB_REF_NAME" --title "$GITHUB_REF_NAME" --generate-notes \
+            dist/teleportty-wl-x86_64-linux dist/latest.json dist/latest.json.sig dist/install.sh

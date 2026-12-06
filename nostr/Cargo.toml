@@ -1,0 +1,22 @@
+[package]
+name = "teleportty-nostr"
+version = "0.2.0"
+edition = "2021"
+license = "MIT"
+
+# Linked into teleportty (Zig): only the parts of Nostr that are cryptography.
+[lib]
+crate-type = ["staticlib"]
+path = "src/lib.rs"
+
+[dependencies]
+nostr = { version = "0.45", features = ["std", "nip44", "os-rng"] }
+uuid = "1"
+hkdf = "0.12"
+sha2 = "0.10"
+
+[profile.release]
+opt-level = "s"
+lto = true
+panic = "abort"
+codegen-units = 1
