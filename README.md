@@ -247,6 +247,7 @@ printf '\033]7501;state=clear\033\\'
 | `[theme] name` | Ghostty 形式のテーマ。絶対パスならそのファイル(`~/.config/teleportty/themes`、`~/.config/ghostty/themes`、`$XDG_DATA_DIRS/ghostty/themes`) |
 | `[theme] background / foreground / accent` | テーマより優先。タブバーの色はここから作る |
 | `[theme] inactive_opacity` | フォーカスのないペインの濃さ(0.5〜1.0) |
+| `[theme] opacity = 0.85` | 端末の地の濃さ(0〜1、既定は 1 = 透けない)。1 未満で後ろのデスクトップが透ける。デスクトップが `ext-background-effect-v1` を持っていれば(KDE Plasma 6 など)、後ろをぼかすよう頼む。ぼかすのはデスクトップで、ここは GPU を使わない。タブバーとパレットは透けない |
 | `[terminal] command` | 新しいセッションが最初に動かすコマンド(他のマシンのセッションにも渡る) |
 | `[keys] "キー" = "操作"` | 既定に重ねる。`"none"` で外す。操作: `new_tab` `close_tab` `next_tab` `previous_tab` `last_tab` `goto_tab N` `new_split right|down` `palette` `goto_split left|right|up|down` `toggle_split_zoom` `new_window` `close_window` `window_list` `rename_window` `delete_window` `move_tab` `move_tab new` `reconnect` `next_attention` `quit` |
 | `[attention] program_status = false` | プログラムの状態を読まない |

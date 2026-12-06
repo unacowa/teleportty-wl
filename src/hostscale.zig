@@ -12,6 +12,7 @@ const wayland = @import("wayland");
 const cwl = wayland.client.wl;
 const wp = wayland.client.wp;
 const xdg = wayland.client.xdg;
+const ext = wayland.client.ext;
 
 const gpa = std.heap.c_allocator;
 
@@ -24,6 +25,11 @@ pub const HostScale = struct {
     seat: ?*cwl.Seat = null,
     keyboard: ?*cwl.Keyboard = null,
     activation: ?*xdg.ActivationV1 = null,
+    /// For asking the desktop to blur what is behind a window (blurBehind).
+    compositor: ?*cwl.Compositor = null,
+    effects: ?*ext.BackgroundEffectManagerV1 = null,
+    /// surfaces that asked before the desktop had announced the two above
+    blur_waiting: std.ArrayList(*anyopaque) = .empty,
     /// Requests for attention the desktop has not answered yet.
     asking: std.ArrayList(*Ask) = .empty,
 
@@ -73,7 +79,11 @@ pub const HostScale = struct {
                 } else if (std.mem.orderZ(u8, g.interface, wp.FractionalScaleManagerV1.interface.name) == .eq) {
                     hs.manager = registry.bind(g.name, wp.FractionalScaleManagerV1, 1) catch null;
                 }
-                else if (std.mem.orderZ(u8, g.interface, xdg.ActivationV1.interface.name) == .eq and hs.activation == null) {
+                else if (std.mem.orderZ(u8, g.interface, ext.BackgroundEffectManagerV1.interface.name) == .eq and hs.effects == null) {
+                    hs.effects = registry.bind(g.name, ext.BackgroundEffectManagerV1, 1) catch null;
+                } else if (std.mem.orderZ(u8, g.interface, cwl.Compositor.interface.name) == .eq and hs.compositor == null) {
+                    hs.compositor = registry.bind(g.name, cwl.Compositor, 1) catch null;
+                } else if (std.mem.orderZ(u8, g.interface, xdg.ActivationV1.interface.name) == .eq and hs.activation == null) {
                     hs.activation = registry.bind(g.name, xdg.ActivationV1, 1) catch null;
                 } else if (std.mem.orderZ(u8, g.interface, cwl.Seat.interface.name) == .eq and hs.seat == null) {
                     hs.seat = registry.bind(g.name, cwl.Seat, 1) catch null;
@@ -81,6 +91,10 @@ pub const HostScale = struct {
                     _ = hs.display.flush();
                 }
                 if (!was and hs.ready()) hs.on_ready(hs.ctx);
+                if (hs.effects != null and hs.compositor != null and hs.blur_waiting.items.len > 0) {
+                    for (hs.blur_waiting.items) |surface| _ = blurBehind(hs, surface);
+                    hs.blur_waiting.clearRetainingCapacity();
+                }
             },
             .global_remove => {},
         }
@@ -118,6 +132,29 @@ pub const HostScale = struct {
         }
     }
 };
+
+/// Ask the desktop to blur what is behind the whole of SURFACE
+/// (ext-background-effect-v1). A desktop that does not announce the protocol
+/// cannot be asked: nothing happens there. One that announces it but cannot
+/// blur right now keeps the request and blurs when it can. If the desktop has
+/// not listed its globals yet, the request is sent when it has. The effect
+/// object lives as long as the surface's connection.
+pub fn blurBehind(hs: *HostScale, surface_ptr: *anyopaque) bool {
+    if (hs.effects == null or hs.compositor == null) {
+        hs.blur_waiting.append(gpa, surface_ptr) catch {};
+        return false;
+    }
+    const effects = hs.effects.?;
+    const compositor = hs.compositor.?;
+    const surface: *cwl.Surface = @ptrCast(surface_ptr);
+    const effect = effects.getBackgroundEffect(surface) catch return false;
+    const region = compositor.createRegion() catch return false;
+    defer region.destroy();
+    region.add(0, 0, std.math.maxInt(i32), std.math.maxInt(i32));
+    effect.setBlurRegion(region);
+    _ = hs.display.flush();
+    return true;
+}
 
 /// One "this window wants attention" on its way to the desktop: the desktop
 /// first hands out a token, the token then names the window.

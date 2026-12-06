@@ -11,6 +11,7 @@ const wlr = @import("wlroots");
 const xkb = @import("xkbcommon");
 
 const text = @import("text.zig");
+const pixman = @import("pixman");
 const Ime = @import("ime.zig").Ime;
 const Clip = @import("clip.zig").Clip;
 const hostscale = @import("hostscale.zig");
@@ -58,7 +59,7 @@ const btn_middle = 0x112;
 const btn_left = 0x110;
 const bar_height = 28;
 /// The button at the right end of the tab bar (opens the palette).
-const version = "0.1.2" ++ (if (@import("build_options").release) "" else "-dev");
+const version = "0.1.3" ++ (if (@import("build_options").release) "" else "-dev");
 const bar_button = 34;
 /// The "+" after the last tab, and the "x" at the right end of a tab.
 const bar_plus = 30;
@@ -842,6 +843,9 @@ const Pane = struct {
     tree: *wlr.SceneTree,
     dim: *wlr.SceneRect,
     back: *wlr.SceneRect,
+    /// The lines to the neighbours, only with translucent terminals.
+    edge_r: ?*wlr.SceneRect = null,
+    edge_b: ?*wlr.SceneRect = null,
     toplevel: ?*Toplevel = null,
     /// Its line of text above the terminal, in a tab with several panes.
     label_buf: *wlr.SceneBuffer,
@@ -1166,6 +1170,7 @@ const Window = struct {
         const hs = server.host_scale orelse return;
         if (window.host != null or !hs.ready() or !window.wlr_output.isWl()) return;
         window.host = hostscale.Surface.create(hs, window.wlr_output.wlGetSurface(), window, onHostScale) catch return;
+        if (cfg.opacity < 1) _ = hostscale.blurBehind(hs, window.wlr_output.wlGetSurface());
         // Until now the buffer size was the window size.
         window.logical_w = @intFromFloat(@round(@as(f32, @floatFromInt(window.wlr_output.width)) / server.scale));
         window.logical_h = @intFromFloat(@round(@as(f32, @floatFromInt(window.wlr_output.height)) / server.scale));
@@ -1794,6 +1799,8 @@ const Server = struct {
         var state = wlr.Output.State.init();
         defer state.finish();
         state.setEnabled(true);
+        // translucent terminals need a window buffer with alpha (ARGB8888)
+        if (cfg.opacity < 1) state.setRenderFormat(0x34325241);
         if (wlr_output.preferredMode()) |mode| {
             state.setMode(mode);
         } else {
@@ -1825,6 +1832,27 @@ const Server = struct {
             .bg = try tree.createSceneRect(0, 0, &look.divider.floats(1)),
             .bar = try tree.createSceneBuffer(null),
         };
+        // Translucent terminals ([theme] opacity). The scene clears what
+        // nothing opaque covers to opaque black, so instead of the opaque
+        // ground there is one transparent pixel stretched over
+        // more than the window and declared opaque: the scene then copies it
+        // (alpha 0) and translucent terminals blend over it. Larger than the
+        // window so that rounding at a fractional scale never leaves an edge
+        // uncovered (an edge would turn the copy into a blend, which is
+        // nothing at alpha 0, and the last frame would show through).
+        if (cfg.opacity < 1) {
+            window.bg.node.setEnabled(false);
+            const px = try text.Canvas.create(1, 1);
+            defer px.drop();
+            const hole = try tree.createSceneBuffer(&px.base);
+            hole.node.lowerToBottom();
+            hole.node.setPosition(-8, -8);
+            hole.setDestSize(16384, 16384);
+            var r: pixman.Region32 = undefined;
+            r.initRect(0, 0, 16384, 16384);
+            defer r.deinit();
+            hole.setOpaqueRegion(&r);
+        }
         wlr_output.events.frame.add(&window.frame);
         wlr_output.events.request_state.add(&window.request_state);
         wlr_output.events.destroy.add(&window.destroy);
@@ -1943,6 +1971,7 @@ const Server = struct {
 
         argv.appendSlice(a, &.{ "footclient", "-s", server.foot_socket, "-a", pane.app_id, "-T", pane.label(&title_buf) }) catch return;
         footOptions(a, &argv) catch return;
+        if (cfg.opacity < 1) argv.appendSlice(a, &.{ "-o", std.fmt.allocPrint(a, "colors-dark.alpha={d:.3}", .{cfg.opacity}) catch return }) catch return;
 
         {
             // It starts by way of this same program (tty.zig), which gives
@@ -2114,6 +2143,16 @@ const Server = struct {
             .dim = try tree.createSceneRect(0, 0, &look.dim),
             .fresh = session == null,
         };
+        if (cfg.opacity < 1) {
+            // The window's ground is transparent then: the lines between
+            // panes are drawn here (the right one and the lower one; at the
+            // window's edge they fall outside it), and the pane's own ground
+            // is as translucent as the terminal will be and goes away when
+            // the terminal is there.
+            pane.back.setColor(&look.bg.floats(cfg.opacity));
+            pane.edge_r = try tree.createSceneRect(gap, 0, &look.divider.floats(1));
+            pane.edge_b = try tree.createSceneRect(0, gap, &look.divider.floats(1));
+        }
         node.* = .{ .kind = .{ .leaf = pane } };
         return pane;
     }
@@ -2527,6 +2566,14 @@ const Server = struct {
         pane.tree.node.setPosition(box.x, box.y);
         pane.dim.setSize(box.width, box.height);
         pane.back.setSize(box.width, box.height);
+        if (pane.edge_r) |e| {
+            e.setSize(gap, box.height);
+            e.node.setPosition(box.width, 0);
+        }
+        if (pane.edge_b) |e| {
+            e.setSize(box.width + gap, gap);
+            e.node.setPosition(0, box.height);
+        }
         if (pane.toplevel) |t| {
             if (!t.overlay) t.scene_tree.node.setPosition(0, lh);
             t.resize(box.width, box.height - lh);
@@ -5327,6 +5374,7 @@ const Toplevel = struct {
         };
         toplevel.pane = pane;
         pane.toplevel = toplevel;
+        if (cfg.opacity < 1) pane.back.node.setEnabled(false);
         toplevel.scene_tree.node.reparent(pane.tree);
         toplevel.scene_tree.node.setPosition(0, 0);
         toplevel.scene_tree.node.setEnabled(true);
@@ -5371,7 +5419,10 @@ const Toplevel = struct {
             if (!server.leaving) server.closePalette();
         };
         const pane = toplevel.pane;
-        if (pane) |p| p.toplevel = null;
+        if (pane) |p| {
+            p.toplevel = null;
+            if (cfg.opacity < 1) p.back.node.setEnabled(true);
+        }
         gpa.destroy(toplevel);
         if (pane) |p| {
             if (!server.leaving) server.removePane(p);
