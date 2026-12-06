@@ -59,7 +59,7 @@ const btn_middle = 0x112;
 const btn_left = 0x110;
 const bar_height = 28;
 /// The button at the right end of the tab bar (opens the palette).
-const version = "0.1.3" ++ (if (@import("build_options").release) "" else "-dev");
+const version = "0.1.4" ++ (if (@import("build_options").release) "" else "-dev");
 const bar_button = 34;
 /// The "+" after the last tab, and the "x" at the right end of a tab.
 const bar_plus = 30;
@@ -1574,6 +1574,8 @@ const Server = struct {
             .overlay = try scene.tree.createSceneTree(),
         };
         try server.ime.init(wl_server, server.seat, server.overlay);
+        server.ime.plate = look.bg;
+        server.ime.outside = .{ .ctx = server, .show = imePanelShow, .hide = imePanelHide };
         server.virtual_keyboard_mgr.events.new_virtual_keyboard.add(&server.new_virtual_keyboard);
 
         // Nested in a desktop: share its clipboard.
@@ -3122,6 +3124,37 @@ const Server = struct {
             server.seat.keyboardNotifyEnter(surface, &.{}, &kb.modifiers);
             server.entered = true;
         } else server.enter(surface);
+    }
+
+    /// Show the input method's panel as a popup of the desktop, which places
+    /// it and may let it reach outside the window. Only when
+    /// the window is one of a desktop that is spoken to in its own units.
+    fn imePanelShow(ctx: *anyopaque, shown: *const @import("ime.zig").Shown) bool {
+        const server: *Server = @ptrCast(@alignCast(ctx));
+        const hs = server.host_scale orelse return false;
+        const window = server.current orelse return false;
+        if (window.host == null or !window.wlr_output.isWl()) return false;
+        const parent = hostscale.windowXdgSurface(window.wlr_output, @sizeOf(wlr.Output), window.wlr_output.wlGetSurface()) orelse return false;
+        // (the anchor must lie in the window)
+        const ax = std.math.clamp(shown.anchor.x - window.x, 0, @max(window.width - 1, 0));
+        const ay = std.math.clamp(shown.anchor.y - window.y, 0, @max(window.height - 1, 0));
+        return hostscale.panelShow(hs, parent, &.{
+            .pixels = shown.pixels,
+            .tex_w = shown.tex_w,
+            .tex_h = shown.tex_h,
+            .w = shown.w,
+            .h = shown.h,
+            .ax = ax,
+            .ay = ay,
+            .aw = std.math.clamp(shown.anchor.width, 1, window.width - ax),
+            .ah = std.math.clamp(shown.anchor.height, 1, window.height - ay),
+            .serial = shown.serial,
+        });
+    }
+
+    fn imePanelHide(ctx: *anyopaque) void {
+        const server: *Server = @ptrCast(@alignCast(ctx));
+        if (server.host_scale) |hs| hostscale.panelHide(hs);
     }
 
     fn imeOrigin(server: *Server, target: ?*Toplevel) @import("ime.zig").Origin {

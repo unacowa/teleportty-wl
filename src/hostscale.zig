@@ -30,6 +30,10 @@ pub const HostScale = struct {
     effects: ?*ext.BackgroundEffectManagerV1 = null,
     /// surfaces that asked before the desktop had announced the two above
     blur_waiting: std.ArrayList(*anyopaque) = .empty,
+    /// For a panel shown as a popup of the desktop (panelShow).
+    wm_base: ?*xdg.WmBase = null,
+    shm: ?*cwl.Shm = null,
+    panel: ?*Panel = null,
     /// Requests for attention the desktop has not answered yet.
     asking: std.ArrayList(*Ask) = .empty,
 
@@ -83,6 +87,12 @@ pub const HostScale = struct {
                     hs.effects = registry.bind(g.name, ext.BackgroundEffectManagerV1, 1) catch null;
                 } else if (std.mem.orderZ(u8, g.interface, cwl.Compositor.interface.name) == .eq and hs.compositor == null) {
                     hs.compositor = registry.bind(g.name, cwl.Compositor, 1) catch null;
+                } else if (std.mem.orderZ(u8, g.interface, xdg.WmBase.interface.name) == .eq and hs.wm_base == null) {
+                    // (a binding of our own, next to the one wlroots holds)
+                    hs.wm_base = registry.bind(g.name, xdg.WmBase, @min(g.version, 3)) catch null;
+                    if (hs.wm_base) |wm| wm.setListener(*HostScale, wmBaseListener, hs);
+                } else if (std.mem.orderZ(u8, g.interface, cwl.Shm.interface.name) == .eq and hs.shm == null) {
+                    hs.shm = registry.bind(g.name, cwl.Shm, 1) catch null;
                 } else if (std.mem.orderZ(u8, g.interface, xdg.ActivationV1.interface.name) == .eq and hs.activation == null) {
                     hs.activation = registry.bind(g.name, xdg.ActivationV1, 1) catch null;
                 } else if (std.mem.orderZ(u8, g.interface, cwl.Seat.interface.name) == .eq and hs.seat == null) {
@@ -97,6 +107,15 @@ pub const HostScale = struct {
                 }
             },
             .global_remove => {},
+        }
+    }
+
+    fn wmBaseListener(wm: *xdg.WmBase, event: xdg.WmBase.Event, hs: *HostScale) void {
+        switch (event) {
+            .ping => |e| {
+                wm.pong(e.serial);
+                _ = hs.display.flush();
+            },
         }
     }
 
@@ -208,6 +227,8 @@ pub fn attention(hs: *HostScale, surface_ptr: *anyopaque) void {
 /// SURFACE is about to go: nothing may name it any more.
 pub fn forget(hs: *HostScale, surface_ptr: *anyopaque) void {
     const surface: *cwl.Surface = @ptrCast(surface_ptr);
+    // (a popup must go before its parent does)
+    panelHide(hs);
     var i: usize = hs.asking.items.len;
     while (i > 0) {
         i -= 1;
@@ -272,3 +293,229 @@ pub const Surface = struct {
         }
     }
 };
+
+// ------------------------------------------------------------------ panel
+
+extern fn wl_proxy_get_class(proxy: *anyopaque) [*:0]const u8;
+extern fn memfd_create(name: [*:0]const u8, flags: c_uint) c_int;
+
+/// The xdg_surface wlroots made for the window of OUTPUT (a wlr_output of
+/// OUTPUT_SIZE bytes, whose wl_surface is SURFACE). A popup needs it as its
+/// parent, and wlroots has no call that hands it out, so it is read from
+/// wlroots' own record of the window: the layout of wlroots 0.20
+/// (backend, link, surface, own_surface, frame_callback, xdg_surface,
+/// xdg_toplevel, straight after the wlr_output). Every step is checked, and
+/// null is the answer when anything is not as expected.
+pub fn windowXdgSurface(output: *anyopaque, output_size: usize, surface: *anyopaque) ?*xdg.Surface {
+    const at = std.mem.alignForward(usize, @intFromPtr(output) + output_size, @alignOf(usize));
+    const words: [*]const usize = @ptrFromInt(at);
+    if (words[3] != @intFromPtr(surface)) return null;
+    if (words[4] & 0xff != 1) return null; // own_surface
+    for ([_]usize{ words[6], words[7] }) |w| if (w == 0 or w % @alignOf(usize) != 0) return null;
+    const xs: *anyopaque = @ptrFromInt(words[6]);
+    const top: *anyopaque = @ptrFromInt(words[7]);
+    if (std.mem.orderZ(u8, wl_proxy_get_class(xs), "xdg_surface") != .eq) return null;
+    if (std.mem.orderZ(u8, wl_proxy_get_class(top), "xdg_toplevel") != .eq) return null;
+    return @ptrCast(xs);
+}
+
+pub const PanelRequest = struct {
+    /// ARGB8888, premultiplied, TEX_W x TEX_H
+    pixels: []const u32,
+    tex_w: i32,
+    tex_h: i32,
+    /// size in the desktop's units
+    w: i32,
+    h: i32,
+    /// the rectangle to stay next to, in the parent window
+    ax: i32,
+    ay: i32,
+    aw: i32,
+    ah: i32,
+    /// changes when the pixels have changed
+    serial: u32,
+};
+
+/// A picture shown as a popup of one of our windows, placed by the desktop
+/// under a rectangle of the window (above it when there is no room on the
+/// screen). It may reach outside the window. It takes no keys and no clicks.
+const Panel = struct {
+    hs: *HostScale,
+    parent: *xdg.Surface,
+    surface: *cwl.Surface,
+    viewport: *wp.Viewport,
+    xdg_surface: *xdg.Surface,
+    popup: *xdg.Popup,
+    /// the desktop has said where the popup is: buffers may be attached
+    configured: bool = false,
+    /// the desktop closed it
+    gone: bool = false,
+    /// waits for the first configure
+    next: ?*cwl.Buffer = null,
+    /// all buffers alive (the desktop may still read a replaced one)
+    buffers: std.ArrayList(*cwl.Buffer) = .empty,
+    req: PanelRequest,
+    token: u32 = 0,
+
+    fn positioner(hs: *HostScale, req: *const PanelRequest) ?*xdg.Positioner {
+        const pos = hs.wm_base.?.createPositioner() catch return null;
+        pos.setSize(@max(req.w, 1), @max(req.h, 1));
+        pos.setAnchorRect(req.ax, req.ay, @max(req.aw, 1), @max(req.ah, 1));
+        pos.setAnchor(.bottom_left);
+        pos.setGravity(.bottom_right);
+        pos.setConstraintAdjustment(.{ .slide_x = true, .flip_y = true });
+        return pos;
+    }
+
+    fn create(hs: *HostScale, parent: *xdg.Surface, req: *const PanelRequest) ?*Panel {
+        const panel = gpa.create(Panel) catch return null;
+        const surface = hs.compositor.?.createSurface() catch {
+            gpa.destroy(panel);
+            return null;
+        };
+        made: {
+            const viewport = hs.viewporter.?.getViewport(surface) catch break :made;
+            const xdg_surface = hs.wm_base.?.getXdgSurface(surface) catch break :made;
+            const pos = positioner(hs, req) orelse break :made;
+            defer pos.destroy();
+            const popup = xdg_surface.getPopup(parent, pos) catch break :made;
+            panel.* = .{
+                .hs = hs,
+                .parent = parent,
+                .surface = surface,
+                .viewport = viewport,
+                .xdg_surface = xdg_surface,
+                .popup = popup,
+                .req = req.*,
+            };
+            // Clicks go through it, to whatever is under it: wlroots, which
+            // reads the pointer on this connection, does not know the surface.
+            if (hs.compositor.?.createRegion()) |empty| {
+                surface.setInputRegion(empty);
+                empty.destroy();
+            } else |_| {}
+            xdg_surface.setListener(*Panel, surfaceListener, panel);
+            popup.setListener(*Panel, popupListener, panel);
+            surface.commit();
+            return panel;
+        }
+        surface.destroy();
+        gpa.destroy(panel);
+        return null;
+    }
+
+    fn destroy(panel: *Panel) void {
+        panel.popup.destroy();
+        panel.xdg_surface.destroy();
+        panel.viewport.destroy();
+        panel.surface.destroy();
+        for (panel.buffers.items) |b| b.destroy();
+        panel.buffers.deinit(gpa);
+        gpa.destroy(panel);
+    }
+
+    /// Copy the pixels into memory the desktop can read.
+    fn upload(panel: *Panel) void {
+        const req = &panel.req;
+        const size: usize = @intCast(req.tex_w * req.tex_h * 4);
+        if (size == 0 or req.pixels.len * 4 < size) return;
+        const fd = memfd_create("teleportty-panel", 1); // MFD_CLOEXEC
+        if (fd < 0) return;
+        defer _ = std.c.close(fd);
+        if (std.c.ftruncate(fd, @intCast(size)) != 0) return;
+        const map = std.c.mmap(null, size, .{ .READ = true, .WRITE = true }, .{ .TYPE = .SHARED }, fd, 0);
+        if (map == std.c.MAP_FAILED) return;
+        @memcpy(@as([*]u8, @ptrCast(map))[0..size], std.mem.sliceAsBytes(req.pixels)[0..size]);
+        _ = std.c.munmap(@alignCast(map), size);
+        const pool = panel.hs.shm.?.createPool(fd, @intCast(size)) catch return;
+        defer pool.destroy();
+        const buffer = pool.createBuffer(0, req.tex_w, req.tex_h, req.tex_w * 4, .argb8888) catch return;
+        panel.buffers.append(gpa, buffer) catch {
+            buffer.destroy();
+            return;
+        };
+        buffer.setListener(*Panel, bufferListener, panel);
+        if (panel.configured) panel.attach(buffer) else panel.next = buffer;
+    }
+
+    fn attach(panel: *Panel, buffer: *cwl.Buffer) void {
+        panel.surface.attach(buffer, 0, 0);
+        panel.surface.damage(0, 0, std.math.maxInt(i32), std.math.maxInt(i32));
+        panel.viewport.setDestination(@max(panel.req.w, 1), @max(panel.req.h, 1));
+        panel.surface.commit();
+    }
+
+    fn surfaceListener(xdg_surface: *xdg.Surface, event: xdg.Surface.Event, panel: *Panel) void {
+        switch (event) {
+            .configure => |e| {
+                xdg_surface.ackConfigure(e.serial);
+                panel.configured = true;
+                if (panel.next) |b| {
+                    panel.next = null;
+                    panel.attach(b);
+                } else panel.surface.commit();
+                _ = panel.hs.display.flush();
+            },
+        }
+    }
+
+    fn popupListener(_: *xdg.Popup, event: xdg.Popup.Event, panel: *Panel) void {
+        switch (event) {
+            .popup_done => panel.gone = true,
+            else => {},
+        }
+    }
+
+    /// The desktop does not read BUFFER any more.
+    fn bufferListener(buffer: *cwl.Buffer, event: cwl.Buffer.Event, panel: *Panel) void {
+        switch (event) {
+            .release => {
+                if (panel.next == buffer) return;
+                const i = std.mem.indexOfScalar(*cwl.Buffer, panel.buffers.items, buffer) orelse return;
+                // (the newest one is the one on show: it stays)
+                if (i + 1 == panel.buffers.items.len) return;
+                _ = panel.buffers.orderedRemove(i);
+                buffer.destroy();
+            },
+        }
+    }
+};
+
+/// Show REQ as a popup of the window behind PARENT, or bring the one on show
+/// up to date. False when the desktop lacks what it takes; nothing is shown
+/// then.
+pub fn panelShow(hs: *HostScale, parent: *xdg.Surface, req: *const PanelRequest) bool {
+    if (hs.wm_base == null or hs.shm == null or hs.compositor == null or hs.viewporter == null) return false;
+    if (hs.panel) |p| if (p.gone or p.parent != parent) panelHide(hs);
+    if (hs.panel) |p| {
+        const old = p.req;
+        p.req = req.*;
+        if (old.ax != req.ax or old.ay != req.ay or old.aw != req.aw or old.ah != req.ah or old.w != req.w or old.h != req.h) {
+            if (p.popup.getVersion() >= 3) {
+                if (Panel.positioner(hs, req)) |pos| {
+                    p.token +%= 1;
+                    p.popup.reposition(pos, p.token);
+                    pos.destroy();
+                }
+            } else {
+                // an old desktop: a popup cannot move, a new one is made
+                panelHide(hs);
+                return panelShow(hs, parent, req);
+            }
+        }
+        if (old.serial != req.serial or old.w != req.w or old.h != req.h) p.upload();
+    } else {
+        const p = Panel.create(hs, parent, req) orelse return false;
+        hs.panel = p;
+        p.upload();
+    }
+    _ = hs.display.flush();
+    return true;
+}
+
+pub fn panelHide(hs: *HostScale) void {
+    const p = hs.panel orelse return;
+    hs.panel = null;
+    p.destroy();
+    _ = hs.display.flush();
+}

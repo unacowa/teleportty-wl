@@ -8,11 +8,35 @@
 const std = @import("std");
 const wl = @import("wayland").server.wl;
 const wlr = @import("wlroots");
+const text = @import("text.zig");
 
 const gpa = std.heap.c_allocator;
 const log = std.log.scoped(.ime);
 
 pub const Origin = struct { x: i32, y: i32, max_w: i32, max_h: i32 };
+
+/// A popup handed to the owner to show.
+pub const Shown = struct {
+    /// ARGB8888, premultiplied, TEX_W x TEX_H
+    pixels: []const u32,
+    tex_w: i32,
+    tex_h: i32,
+    /// size in layout units
+    w: i32,
+    h: i32,
+    /// the text cursor, in the layout
+    anchor: wlr.Box,
+    /// changes when the pixels have changed
+    serial: u32,
+};
+
+/// How the owner shows a popup itself, if it can.
+pub const Outside = struct {
+    ctx: *anyopaque,
+    /// False: not possible (now); the popup is drawn inside then.
+    show: *const fn (ctx: *anyopaque, shown: *const Shown) bool,
+    hide: *const fn (ctx: *anyopaque) void,
+};
 
 pub const Ime = struct {
     seat: *wlr.Seat,
@@ -20,6 +44,12 @@ pub const Ime = struct {
     overlay: *wlr.SceneTree,
     /// Layout position of the focused surface, and the window it must stay in.
     origin: Origin = .{ .x = 0, .y = 0, .max_w = 0, .max_h = 0 },
+    /// Colour put under the body of a popup, so that a translucent one (the
+    /// input method's theme decides) is not read against the terminal's text.
+    /// The owner sets it after init.
+    plate: text.Rgb = .{ .r = 0, .g = 0, .b = 0 },
+    /// The owner sets it after init, or leaves it.
+    outside: ?Outside = null,
 
     text_input_mgr: *wlr.TextInputManagerV3,
     input_method_mgr: *wlr.InputMethodManagerV2,
@@ -190,14 +220,19 @@ pub const Ime = struct {
     fn handleImPopup(listener: *wl.Listener(*wlr.InputPopupSurfaceV2), wlr_popup: *wlr.InputPopupSurfaceV2) void {
         const ime: *Ime = @fieldParentPtr("im_popup", listener);
         const popup = gpa.create(Popup) catch return;
-        popup.* = .{
-            .ime = ime,
-            .wlr = wlr_popup,
-            .tree = ime.overlay.createSceneSubsurfaceTree(wlr_popup.surface) catch {
-                gpa.destroy(popup);
-                return;
-            },
+        const tree = ime.overlay.createSceneTree() catch {
+            gpa.destroy(popup);
+            return;
         };
+        // (the plate first: it lies under the surface)
+        const plate = tree.createSceneBuffer(null) catch null;
+        _ = tree.createSceneSubsurfaceTree(wlr_popup.surface) catch {
+            tree.node.destroy();
+            gpa.destroy(popup);
+            return;
+        };
+        popup.* = .{ .ime = ime, .wlr = wlr_popup, .tree = tree, .plate = plate };
+        popup.drawPlate();
         ime.popups.append(gpa, popup) catch {};
         wlr_popup.events.destroy.add(&popup.destroy);
         wlr_popup.surface.events.commit.add(&popup.commit);
@@ -216,15 +251,20 @@ pub const Ime = struct {
         }
     }
 
-    /// Put the candidate window under the text cursor, inside the window.
+    /// Put the candidate window under the text cursor. The owner is asked to
+    /// show it (as a popup of the desktop, which then decides where exactly
+    /// and may let it reach outside the window); if it cannot, the popup is
+    /// drawn inside the window, above the cursor when there is no room below.
     pub fn placePopups(ime: *Ime) void {
         const ti = ime.activeTextInput();
+        var out_used = false;
+        defer if (!out_used) if (ime.outside) |o| o.hide(o.ctx);
         for (ime.popups.items) |popup| {
+            popup.outside = false;
             const t = ti orelse {
                 popup.tree.node.setEnabled(false);
                 continue;
             };
-            popup.tree.node.setEnabled(true);
             var rect: wlr.Box = if (t.active_features.cursor_rectangle)
                 t.current.cursor_rectangle
             else
@@ -233,6 +273,28 @@ pub const Ime = struct {
             const ph = popup.wlr.surface.current.height;
             var x = ime.origin.x + rect.x;
             var y = ime.origin.y + rect.y + rect.height;
+            if (!out_used and pw > 0 and ph > 0) outside: {
+                const o = ime.outside orelse break :outside;
+                const c = popup.pixels orelse break :outside;
+                if (!o.show(o.ctx, &.{
+                    .pixels = c.data,
+                    .tex_w = c.width,
+                    .tex_h = c.height,
+                    .w = pw,
+                    .h = ph,
+                    .anchor = .{ .x = x, .y = ime.origin.y + rect.y, .width = rect.width, .height = rect.height },
+                    .serial = popup.serial,
+                })) break :outside;
+                out_used = true;
+                popup.outside = true;
+                popup.tree.node.setEnabled(false);
+                // (as if it were right under the cursor)
+                rect.x = 0;
+                rect.y = -rect.height;
+                popup.wlr.sendTextInputRectangle(&rect);
+                continue;
+            }
+            popup.tree.node.setEnabled(true);
             if (x + pw > ime.origin.max_w) x = @max(0, ime.origin.max_w - pw);
             if (y + ph > ime.origin.max_h) y = @max(0, ime.origin.y + rect.y - ph);
             popup.tree.node.setPosition(x, y);
@@ -290,14 +352,87 @@ const TextInput = struct {
 const Popup = struct {
     ime: *Ime,
     wlr: *wlr.InputPopupSurfaceV2,
+    /// holds the plate and, above it, the popup's surface
     tree: *wlr.SceneTree,
+    plate: ?*wlr.SceneBuffer,
+    /// The popup over its plate, for showing it outside the window.
+    pixels: ?*text.Canvas = null,
+    serial: u32 = 0,
+    /// shown outside the window at the moment
+    outside: bool = false,
 
     commit: wl.Listener(*wlr.Surface) = .init(handleCommit),
     destroy: wl.Listener(void) = .init(handleDestroy),
 
     fn handleCommit(listener: *wl.Listener(*wlr.Surface), _: *wlr.Surface) void {
         const popup: *Popup = @fieldParentPtr("commit", listener);
+        popup.drawPlate();
         popup.ime.placePopups();
+        // Shown outside, the surface is not in the scene, which would tell
+        // the input method when its picture has been used.
+        if (popup.outside) {
+            var now: std.posix.timespec = undefined;
+            _ = std.c.clock_gettime(.MONOTONIC, &now);
+            popup.wlr.surface.sendFrameDone(&now);
+        }
+    }
+
+    /// Make the plate in the shape of the popup's body: opaque where the
+    /// popup is more than faintly there, nothing under its shadow and round
+    /// corners. Needs the popup's pixels, which only a renderer that keeps
+    /// them in memory hands out; with another one there is no plate.
+    fn drawPlate(popup: *Popup) void {
+        const plate = popup.plate orelse return;
+        const surface = popup.wlr.surface;
+        const texture = if (surface.buffer) |b| b.texture else null;
+        const canvas = made: {
+            const t = texture orelse break :made null;
+            const c = text.Canvas.create(@intCast(t.width), @intCast(t.height)) catch break :made null;
+            if (!t.readPixels(&.{
+                .data = @ptrCast(c.data.ptr),
+                .format = 0x34325241, // ARGB8888
+                .stride = t.width * 4,
+                .dst_x = 0,
+                .dst_y = 0,
+                .src_box = .{ .x = 0, .y = 0, .width = 0, .height = 0 },
+            })) {
+                c.drop();
+                break :made null;
+            }
+            break :made c;
+        };
+        if (popup.pixels) |old| old.drop();
+        popup.pixels = null;
+        popup.serial +%= 1;
+        const c = canvas orelse {
+            plate.setBuffer(null);
+            return;
+        };
+        defer c.drop();
+        const whole = if (popup.ime.outside != null) text.Canvas.create(c.width, c.height) catch null else null;
+        const rgb = popup.ime.plate;
+        for (c.data, 0..) |*px, i| {
+            // from a quarter of full strength up, reaching opaque at a half
+            // (a ramp instead of a step keeps round corners smooth)
+            const src = px.*;
+            const a: u32 = src >> 24;
+            const k: u32 = @min(255, (a -| 64) * 4);
+            px.* = k << 24 | (rgb.r * k / 255) << 16 | (rgb.g * k / 255) << 8 | (rgb.b * k / 255);
+            if (whole) |w| {
+                // the popup over the plate
+                const rest = 255 - a;
+                var out: u32 = 0;
+                inline for (.{ 24, 16, 8, 0 }) |shift| {
+                    const s: u32 = (src >> shift) & 0xff;
+                    const p: u32 = (px.* >> shift) & 0xff;
+                    out |= @as(u32, @min(255, s + p * rest / 255)) << shift;
+                }
+                w.data[i] = out;
+            }
+        }
+        popup.pixels = whole;
+        plate.setBuffer(&c.base);
+        plate.setDestSize(surface.current.width, surface.current.height);
     }
 
     fn handleDestroy(listener: *wl.Listener(void)) void {
@@ -306,9 +441,11 @@ const Popup = struct {
         popup.commit.link.remove();
         popup.destroy.link.remove();
         popup.tree.node.destroy();
+        if (popup.pixels) |c| c.drop();
         if (std.mem.indexOfScalar(*Popup, ime.popups.items, popup)) |i| {
             _ = ime.popups.swapRemove(i);
         }
         gpa.destroy(popup);
+        ime.placePopups();
     }
 };
