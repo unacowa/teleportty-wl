@@ -45,6 +45,9 @@ pub const HostScale = struct {
     /// Called with the desktop's keymap (text of SIZE bytes behind FD, which
     /// the callee closes).
     on_keymap: *const fn (ctx: *anyopaque, fd: i32, size: u32) void,
+    /// Called with the desktop's key repeat: RATE keys a second (0: none)
+    /// after DELAY milliseconds.
+    on_repeat: *const fn (ctx: *anyopaque, rate: i32, delay: i32) void,
     ctx: *anyopaque,
 
     pub fn create(
@@ -53,6 +56,7 @@ pub const HostScale = struct {
         on_ready: *const fn (ctx: *anyopaque) void,
         on_focus: *const fn (ctx: *anyopaque, surface: ?*anyopaque) void,
         on_keymap: *const fn (ctx: *anyopaque, fd: i32, size: u32) void,
+        on_repeat: *const fn (ctx: *anyopaque, rate: i32, delay: i32) void,
     ) !*HostScale {
         const display: *cwl.Display = @ptrCast(remote);
         const hs = try gpa.create(HostScale);
@@ -63,6 +67,7 @@ pub const HostScale = struct {
             .on_ready = on_ready,
             .on_focus = on_focus,
             .on_keymap = on_keymap,
+            .on_repeat = on_repeat,
             .ctx = ctx,
         };
         hs.registry.setListener(*HostScale, registryListener, hs);
@@ -96,7 +101,8 @@ pub const HostScale = struct {
                 } else if (std.mem.orderZ(u8, g.interface, xdg.ActivationV1.interface.name) == .eq and hs.activation == null) {
                     hs.activation = registry.bind(g.name, xdg.ActivationV1, 1) catch null;
                 } else if (std.mem.orderZ(u8, g.interface, cwl.Seat.interface.name) == .eq and hs.seat == null) {
-                    hs.seat = registry.bind(g.name, cwl.Seat, 1) catch null;
+                    // (4: the keyboard tells its repeat rate)
+                    hs.seat = registry.bind(g.name, cwl.Seat, @min(g.version, 4)) catch null;
                     if (hs.seat) |seat| seat.setListener(*HostScale, seatListener, hs);
                     _ = hs.display.flush();
                 }
@@ -138,7 +144,8 @@ pub const HostScale = struct {
         }
     }
 
-    /// Only "which of our windows has the keyboard" is taken from here; the
+    /// Only "which of our windows has the keyboard", the keymap and the
+    /// repeat rate are taken from here; the
     /// keys themselves come through wlroots' own keyboard on this connection.
     fn keyboardListener(_: *cwl.Keyboard, event: cwl.Keyboard.Event, hs: *HostScale) void {
         switch (event) {
@@ -147,6 +154,7 @@ pub const HostScale = struct {
             },
             .enter => |e| if (e.surface) |surface| hs.on_focus(hs.ctx, surface),
             .leave => hs.on_focus(hs.ctx, null),
+            .repeat_info => |e| hs.on_repeat(hs.ctx, e.rate, e.delay),
             else => {},
         }
     }

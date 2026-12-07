@@ -59,7 +59,7 @@ const btn_middle = 0x112;
 const btn_left = 0x110;
 const bar_height = 28;
 /// The button at the right end of the tab bar (opens the palette).
-const version = "0.1.4" ++ (if (@import("build_options").release) "" else "-dev");
+const version = "0.1.5" ++ (if (@import("build_options").release) "" else "-dev");
 const bar_button = 34;
 /// The "+" after the last tab, and the "x" at the right end of a tab.
 const bar_plus = 30;
@@ -1436,6 +1436,10 @@ const Server = struct {
     request_set_selection: wl.Listener(*wlr.Seat.event.RequestSetSelection) = .init(requestSetSelection),
     request_set_primary_selection: wl.Listener(*wlr.Seat.event.RequestSetPrimarySelection) = .init(requestSetPrimarySelection),
     keyboards: wl.list.Head(Keyboard, .link) = undefined,
+    /// Key repeat told to the terminals: keys a second, after milliseconds.
+    /// The desktop's, once it has said (onHostRepeat).
+    repeat_rate: i32 = 25,
+    repeat_delay: i32 = 600,
 
     cursor: *wlr.Cursor,
     cursor_mgr: *wlr.XcursorManager,
@@ -1654,7 +1658,7 @@ const Server = struct {
             break :blk null;
         };
         if (!server.scale_forced) {
-            server.host_scale = hostscale.HostScale.create(backend.wlGetRemoteServer(), server, onHostReady, onHostFocus, onHostKeymap) catch null;
+            server.host_scale = hostscale.HostScale.create(backend.wlGetRemoteServer(), server, onHostReady, onHostFocus, onHostKeymap, onHostRepeat) catch null;
         }
     }
 
@@ -1726,6 +1730,17 @@ const Server = struct {
         while (it.next()) |kb| {
             if (!kb.virtual and kb.device.isWl()) _ = kb.device.toKeyboard().setKeymap(keymap);
         }
+    }
+
+    /// The desktop's key repeat, for every keyboard here: the terminals do
+    /// the repeating themselves, at the rate they are told.
+    fn onHostRepeat(ctx: *anyopaque, rate: i32, delay: i32) void {
+        const server: *Server = @ptrCast(@alignCast(ctx));
+        if (rate < 0 or delay < 0) return;
+        server.repeat_rate = rate;
+        server.repeat_delay = delay;
+        var it = server.keyboards.iterator(.forward);
+        while (it.next()) |kb| kb.device.toKeyboard().setRepeatInfo(rate, delay);
     }
 
     /// Ask the backend for one more output: it arrives as a new window.
@@ -5545,8 +5560,8 @@ const Keyboard = struct {
             defer keymap.unref();
             const use = if (cfg.xkb_layout == null and device.isWl()) server.host_keymap orelse keymap else keymap;
             if (!wlr_keyboard.setKeymap(use)) return error.SetKeymapFailed;
-            wlr_keyboard.setRepeatInfo(25, 600);
         }
+        wlr_keyboard.setRepeatInfo(server.repeat_rate, server.repeat_delay);
 
         wlr_keyboard.events.modifiers.add(&keyboard.modifiers);
         wlr_keyboard.events.key.add(&keyboard.key);
