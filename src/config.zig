@@ -22,10 +22,6 @@ pub const Theme = struct {
 pub const Key = struct { key: []const u8, action: []const u8 };
 
 pub const Config = struct {
-    /// Terminal font as fontconfig names, in order of preference.
-    font_family: ?[]const u8 = null,
-    /// CSS pixels, as the earlier teleportty took it (16 = 12pt).
-    font_size: ?f32 = null,
     ui_font_family: ?[]const u8 = null,
     ui_font_size: ?f32 = null,
     /// What a new session runs instead of the login shell.
@@ -51,9 +47,9 @@ pub const Config = struct {
     relays: std.ArrayList([]const u8) = .empty,
     theme: Theme = .{},
     inactive_opacity: f32 = 0.72,
-    /// How opaque the ground of the terminals is ([theme] opacity). Below 1
-    /// the desktop shows through, blurred where the desktop can do that.
-    opacity: f32 = 1.0,
+    /// Ask the desktop to blur what is behind the window ([theme] blur),
+    /// for terminals that foot.ini makes translucent.
+    blur: bool = false,
     scale: ?f32 = null,
     xkb_layout: ?[:0]const u8 = null,
     xkb_variant: ?[:0]const u8 = null,
@@ -206,7 +202,9 @@ pub fn load() Config {
                 if (value != .string) break :blk false;
                 cfg.keys.append(gpa, .{ .key = key, .action = value.string }) catch {};
             } else if (eql(u8, section, "font")) {
-                if (eql(u8, key, "family") and value == .string) cfg.font_family = value.string else if (eql(u8, key, "size") and value == .number and value.number >= 6 and value.number <= 72) cfg.font_size = @floatCast(value.number) else break :blk false;
+                // The terminal's font is written in foot.ini (the earlier
+                // teleportty reads this section of the same file).
+                break :blk true;
             } else if (eql(u8, section, "ui.font")) {
                 if (eql(u8, key, "family") and value == .string) cfg.ui_font_family = value.string else if (eql(u8, key, "size") and value == .number and value.number >= 10 and value.number <= 24) cfg.ui_font_size = @floatCast(value.number) else break :blk false;
             } else if (eql(u8, section, "terminal")) {
@@ -220,7 +218,9 @@ pub fn load() Config {
                     else => break :blk false,
                 }
             } else if (eql(u8, section, "theme")) {
-                if (eql(u8, key, "name") and value == .string) theme_name = value.string else if (eql(u8, key, "inactive_opacity") and value == .number) cfg.inactive_opacity = @floatCast(std.math.clamp(value.number, 0.5, 1.0)) else if (eql(u8, key, "opacity") and value == .number) cfg.opacity = @floatCast(std.math.clamp(value.number, 0.0, 1.0)) else if (value == .string) {
+                if (eql(u8, key, "name") and value == .string) theme_name = value.string else if (eql(u8, key, "inactive_opacity") and value == .number) cfg.inactive_opacity = @floatCast(std.math.clamp(value.number, 0.5, 1.0)) else if (eql(u8, key, "blur") and value == .boolean) cfg.blur = value.boolean else if (eql(u8, key, "opacity")) {
+                    // (of the earlier teleportty; here it is alpha in foot.ini)
+                } else if (value == .string) {
                     const c = parseHex(value.string) orelse break :blk false;
                     if (eql(u8, key, "background")) own.background = c else if (eql(u8, key, "foreground")) own.foreground = c else if (eql(u8, key, "accent")) own.accent = c else break :blk false;
                 } else break :blk false;

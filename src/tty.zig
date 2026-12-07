@@ -9,7 +9,7 @@
 //! both ends in between and one thread of it carries the bytes across
 //! (`run`).
 //!
-//! The thread is kept to this (see "境界の規則" in the README):
+//! The thread is kept to this (see "Boundary rules" in the README):
 //!   - it carries bytes and looks at them; it does not interpret a report,
 //!     it only cuts it out and hands it to the main thread;
 //!   - nothing in it grows: the buffers, the pairs and the queue to the main

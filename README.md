@@ -1,227 +1,282 @@
 # teleportty-wl
 
-端末ワークスペース。ペインは zmx セッションにつないだ foot の窓で、このプロセスは
-それを 1 つの窓の中にタブと分割で並べる小さな入れ子の Wayland コンポジッター。
+A terminal workspace. Panes are foot windows attached to zmx sessions, and this
+process is a small nested Wayland compositor that arranges them as tabs and
+splits inside one window.
 
-- 前身: `../teleportty`(Tauri + xterm.js。WebView が重かった)、`../wm-term`(入れ子 river + Gliver)
-- 方針: Linux (Wayland) 専用。wlroots 0.20 + Zig 0.17。描画は pixman(GL コンテキストなし)。
-  端末は `foot --server` 1 つ + ペインごとの `footclient`。サイトのペインは当面なし。
+- Predecessors: `teleportty` (Tauri + xterm.js; the WebView was heavy) and
+  `wm-term` (nested river + Gliver).
+- Approach: Linux (Wayland) only. wlroots 0.20 + Zig 0.17. Drawing is pixman
+  (no GL context). The terminal is one `foot --server` plus a `footclient` per
+  pane. No web panes for now.
 
-## インストール
+## Install
 
 ```sh
 curl --proto '=https' --tlsv1.2 -fsSL https://github.com/unacowa/teleportty-wl/releases/latest/download/install.sh | sh
 ```
 
-root は使わない。置くものは 3 つ: 実行ファイル `~/.local/bin/teleportty-wl`、メニューの項目
-`~/.local/share/applications/teleportty-wl.desktop`、アイコン
-`~/.local/share/icons/hicolor/scalable/apps/teleportty-wl.svg`(`PREFIX` と `XDG_DATA_HOME` で場所を変えられる)。
-足りないもの(wlroots 0.20、foot、zmx)があれば、入れ方と一緒に表示する。`sh install.sh --uninstall` で 3 つを消す
-(設定と状態、セッションは残る)。
+No root. Three files are placed: the executable `~/.local/bin/teleportty-wl`,
+the menu entry `~/.local/share/applications/teleportty-wl.desktop`, and the icon
+`~/.local/share/icons/hicolor/scalable/apps/teleportty-wl.svg` (`PREFIX` and
+`XDG_DATA_HOME` change the places). If something is missing (wlroots 0.20, foot,
+zmx), it says so and how to install it. `sh install.sh --uninstall` removes the
+three files (settings, state and sessions stay).
 
-配布している実行ファイルは Arch Linux の上でビルドしたもので、システムの wlroots 0.20 を使う。同じくらい新しい
-ディストリビューションで動く。それ以外ではソースからビルドする(下)。
+The released executable is built on Arch Linux and uses the system's wlroots
+0.20. It runs on distributions about as recent. Elsewhere, build from source
+(below).
 
-この最初のダウンロードを守るのは HTTPS だけ。以後の更新は署名を確かめる(「更新」)。
+This first download is protected by HTTPS only. Later updates check a signature
+("Updates").
 
-## 更新
+## Updates
 
-起動の数秒後と、その後は 1 日に 1 回、GitHub の最新リリースの `latest.json` を見に行く。新しい版があれば
-タブバーの右に `Update vX.Y.Z` と出て、パレットに `Update to vX.Y.Z` が加わる。それを実行するまで何も
-ダウンロードしない。タブバーの表示はクリックでき、`Update ...` なら実行、`Restart to apply ...` なら
-再起動になる。
+A few seconds after start, and once a day after that, the latest release's
+`latest.json` on GitHub is looked at. If there is a newer version, the right of
+the tab bar says `Update vX.Y.Z` and the palette gains `Update to vX.Y.Z`.
+Nothing is downloaded until you run that. The note in the tab bar can be
+clicked: `Update ...` runs the update, `Restart to apply ...` restarts.
 
-実行すると新しい実行ファイルを取ってきて、インストール済みのファイルと置き換える。`latest.json` は版と
-ファイルの SHA-256 を持ち、リリースの鍵(Ed25519)で署名されている。プログラムに組み込んだ公開鍵で署名を
-確かめ、ファイルがその SHA-256 と一致したときだけ置き換える。動いているプログラムは古いままで、タブバーは
-`Restart to apply vX.Y.Z` になる。パレットの `Restart to apply ...` か、終了して起動し直すと新しい版になる
-(セッションは動き続け、パレットからの再起動は開いていた窓をそのまま戻す)。自分からは再起動しない。
-
-```sh
-teleportty-wl msg update          # いまの版と、分かっている更新
-teleportty-wl msg update check    # いま見に行く
-teleportty-wl msg update apply    # 取ってきて置き換える
-teleportty-wl msg restart         # 起動し直す
-```
-
-`[update] check = false` で見に行かない。実行ファイルのあるディレクトリに書き込めないとき(パッケージで
-入れたとき)と、`-Drelease=true` なしでビルドしたもの(版が `X.Y.Z-dev`)も見に行かない。通信は子プロセス
-(`teleportty-wl update check|apply`)が curl で行う。
-
-## ビルドと実行
+Running it fetches the new executable and replaces the installed file.
+`latest.json` holds the version and the file's SHA-256, and is signed with the
+release key (Ed25519). The signature is checked against the public key built
+into the program, and the file is replaced only when it matches that SHA-256.
+The running program stays the old one and the tab bar turns to
+`Restart to apply vX.Y.Z`. The palette's `Restart to apply ...`, or quitting and
+starting again, gives the new version (sessions keep running, and a restart
+from the palette brings back the windows that were open). It never restarts by
+itself.
 
 ```sh
-zig build -Doptimize=ReleaseSafe       # リリースと同じ版の名前にするなら -Drelease=true
-./zig-out/bin/teleportty-wl            # デスクトップ上の 1 つの窓として開く
+teleportty-wl msg update          # this version, and the update known of
+teleportty-wl msg update check    # look now
+teleportty-wl msg update apply    # fetch and replace
+teleportty-wl msg restart         # start again
 ```
 
-メニューへの登録とアイコン: `tools/install-desktop.sh`(`~/.local/share` にメニューの項目とアイコンを置く。
-`--bin` で実行ファイルも `~/.local/bin` に入れる。`--remove` で取り除く)。窓のアイコンは、デスクトップが
-窓の app id `teleportty-wl` と同じ名前のメニュー項目から引くので、この登録をして初めて付く。
-アイコンの元は `assets/teleportty-wl.svg`。
+`[update] check = false` stops the looking. It also does not look when the
+directory of the executable cannot be written (installed by a package), or when
+built without `-Drelease=true` (the version is `X.Y.Z-dev`). The network is
+used by a child process (`teleportty-wl update check|apply`) through curl.
 
-## 起動とワークスペース
+## Build and run
 
 ```sh
-teleportty-wl                 # 最後に使ったワークスペース。その窓の一覧が出る
-teleportty-wl --window NAME   # その窓を、一覧を通さずに開く
-teleportty-wl --new           # 新しいワークスペースを始める
-teleportty-wl --share         # ワークスペースを共有にする。UUID を表示する
-teleportty-wl --open UUID     # 共有されたワークスペースを UUID で開く
-teleportty-wl --open NAME     # このマシンにあるワークスペースを開く(--list に出る名前)
-teleportty-wl --list          # このマシンにあるワークスペースと、その窓
+zig build -Doptimize=ReleaseSafe       # add -Drelease=true for the version name of a release
+./zig-out/bin/teleportty-wl            # opens as one window on the desktop
 ```
 
-- **窓の一覧**: 起動すると、まずワークスペースの窓の一覧が出る。先頭が `New window...`(名前を聞く。
-  空なら `window N`)、続いて窓が 1 行ずつ。文字を打つと絞り込み、↑↓ で選び、Enter で開く。選んだ窓は
-  一覧が出ていたその窓に開く。Esc で一覧を閉じると、その窓も閉じる(ほかに窓が無ければ終了する)。
-  保存された窓が 1 つも無いときは一覧を出さず、新しい窓を開く。
-- 動いているときにもう一度 `teleportty-wl` を実行すると、新しいプロセスは作らず、動いている側に
-  一覧の窓が 1 つ出る。すでに開いている窓を選ぶと、その窓が前に出る(デスクトップが許す範囲で)。
-- `--window NAME` は `--new` `--share` `--open` の後ろにも書ける。その名前の窓が無ければ一覧が出る
-  (ワークスペースが空なら、その名前の窓を作る)。動いているときは、その窓を開くか前に出す。
-- `[start] windows = "restore"` と設定に書くと、一覧の代わりに、前回開いていた窓がそのまま戻る
-  (このとき、もう一度の実行は新しい窓を 1 つ足す)。
-- **ワークスペース**: 1 つのワークスペースが 1 つのプロセスで、状態は
-  `~/.local/state/teleportty-wl/` に 1 つずつある(`main.json`、`--new` や `--open UUID` のものは
-  `ws-<UUID の先頭 8 桁>.json`)。引数なしの起動と `teleportty-wl msg` は、最後に起動したもの
-  (同じ場所の `current`)を相手にする。`--open NAME` の NAME は、`--list` の左端の名前、UUID の先頭、
-  ワークスペースに付けた名前のどれでもよい。別々のワークスペースは同時に動かせる。
+Menu entry and icon: `tools/install-desktop.sh` (puts the menu entry and the
+icon under `~/.local/share`; `--bin` also puts the executable in
+`~/.local/bin`; `--remove` takes them away). A desktop takes a window's icon
+from the menu entry named like the window's app id `teleportty-wl`, so the icon
+appears only after this. The icon's source is `assets/teleportty-wl.svg`.
 
-ビルドには cargo も要る(共有の暗号部分 `nostr/` が Rust)。実行ファイルは 1 つ。
+Building also needs cargo (the crypto of sharing, `nostr/`, is Rust). There is
+one executable.
 
-必要なもの: `wlroots0.20` `foot`(fcft を含む) `zmx`、ビルドに `wayland-protocols`。
+Needed: `wlroots0.20`, `foot` (with fcft), `zmx`; to build, `wayland-protocols`.
 
-## キー(Ghostty の Linux 既定)
+## Starting, and workspaces
 
-| キー | 動作 |
+```sh
+teleportty-wl                 # the workspace used last: the list of its windows
+teleportty-wl --window NAME   # open that window without the list
+teleportty-wl --new           # start a new workspace
+teleportty-wl --share         # make the workspace shared; prints the UUID
+teleportty-wl --open UUID     # open a shared workspace by its UUID
+teleportty-wl --open NAME     # open a workspace of this machine (a name --list shows)
+teleportty-wl --list          # the workspaces of this machine, and their windows
+```
+
+- **The list of windows**: at start, the list of the workspace's windows is
+  shown first. `New window...` is at the top (asks for a name; empty gives
+  `window N`), then one line per window. Typing narrows it, Up/Down chooses,
+  Enter opens. The chosen window opens in the window that showed the list. Esc
+  closes the list and that window with it (and quits if there is no other
+  window). With no saved window, no list is shown and a new window opens.
+- Running `teleportty-wl` again while it runs makes no new process: the running
+  one shows one more window with the list. Choosing a window that is already
+  open brings it forward (as far as the desktop allows).
+- `--window NAME` may also follow `--new`, `--share`, `--open`. If there is no
+  window of that name the list is shown (in an empty workspace the window is
+  made). While running, it opens that window or brings it forward.
+- With `[start] windows = "restore"` in the settings, the windows that were
+  open last time come back instead of the list (a second run then adds one new
+  window).
+- **Workspaces**: one workspace is one process, each with its state in
+  `~/.local/state/teleportty-wl/` (`main.json`; for `--new` and `--open UUID`,
+  `ws-<first 8 digits of the UUID>.json`). Starting without arguments and
+  `teleportty-wl msg` address the one started last (`current` in the same
+  place). The NAME of `--open NAME` may be the name at the left of `--list`,
+  the start of the UUID, or the name given to the workspace. Different
+  workspaces can run at the same time.
+
+## Keys (Ghostty's Linux defaults)
+
+| Key | Action |
 |---|---|
-| Ctrl+Shift+T / W | 新しいタブ / タブを閉じる(そのタブのセッションを終了) |
-| Ctrl+PgDn・Ctrl+Tab / Ctrl+PgUp・Ctrl+Shift+Tab | 次 / 前のタブ |
-| Alt+1〜8 / Alt+9 | N 番目 / 最後のタブ |
-| Ctrl+Shift+O / E | 右 / 下に分割(同じホストに新しいセッション) |
-| Ctrl+Alt+矢印 | 分割間の移動 |
-| Ctrl+Shift+Enter | 分割のズーム |
-| Ctrl+Shift+N | 新しい窓(名前を聞く。空のまま Enter で `window N`) |
-| Ctrl+Alt+W、Alt+F4、窓の閉じるボタン | その窓を閉じる(セッションは残り、窓は一覧から開き直せる) |
-| Ctrl+Shift+L | 閉じた窓の一覧(↑↓ で選び Enter で開く) |
-| Ctrl+Shift+P | パレット(下記) |
-| Ctrl+Shift+Q | 終了(窓もセッションも残り、次の起動の一覧から開ける) |
+| Ctrl+Shift+T / W | new tab / close the tab (ends its sessions) |
+| Ctrl+PgDn, Ctrl+Tab / Ctrl+PgUp, Ctrl+Shift+Tab | next / previous tab |
+| Alt+1..8 / Alt+9 | tab N / last tab |
+| Ctrl+Shift+O / E | split right / down (a new session on the same host) |
+| Ctrl+Alt+arrows | move between splits |
+| Ctrl+Shift+Enter | zoom the split |
+| Ctrl+Shift+N | new window (asks for a name; Enter on empty gives `window N`) |
+| Ctrl+Alt+W, Alt+F4, the window's close button | close the window (sessions stay; the window can be opened again from the list) |
+| Ctrl+Shift+L | the list of closed windows (Up/Down, Enter opens) |
+| Ctrl+Shift+P | the palette (below) |
+| Ctrl+Shift+Q | quit (windows and sessions stay, and are in the list at the next start) |
 
-## 外からの操作
+## Control from outside
 
-制御ソケットは `$XDG_RUNTIME_DIR/teleportty-wl-main.sock`。窓の中で動くものには `TELEPORTTY_SOCK` も渡る。
-ソケット名の `main` のところはワークスペースごとに違う(上の「起動とワークスペース」)。
+The control socket is `$XDG_RUNTIME_DIR/teleportty-wl-main.sock`. What runs
+inside the window is also given `TELEPORTTY_SOCK`. The `main` in the socket's
+name differs per workspace ("Starting, and workspaces").
 
 ```sh
-teleportty-wl msg dump                 # 構成を JSON で
+teleportty-wl msg dump                 # the layout as JSON
 teleportty-wl msg new-tab | close-tab | next-tab | prev-tab | goto-tab N | last-tab
 teleportty-wl msg split right|down
 teleportty-wl msg focus left|right|up|down
 teleportty-wl msg zoom | quit
-teleportty-wl msg new-window [NAME] | close-window | window N   # 窓を足す(名前つきでも) / 閉じる / N 番目の窓を操作対象に
-teleportty-wl msg show-window NAME|ID                    # その窓を開く。開いていれば前に出す
-teleportty-wl msg list-window                            # 窓の一覧を、新しい窓に出す(起動のときと同じ)
-teleportty-wl msg windows                                # 窓の一覧(open / closed、id、名前、セッション)
-teleportty-wl msg open-window NAME|ID                    # 閉じた窓を開く
-teleportty-wl msg rename-window NAME                     # いまの窓の名前(タブバー右端に出る)
-teleportty-wl msg rename-tab [NAME]                      # いまのタブの名前(NAME なしで自動に戻す)
-teleportty-wl msg forget-window NAME|ID                  # 閉じた窓の記録を消す(セッションはそのまま)
-teleportty-wl msg delete-closed NAME|ID                  # 閉じた窓を、そのセッションごと消す
-teleportty-wl msg delete-window                          # いまの窓を、そのセッションごと消す
-teleportty-wl msg move-tab new|N                         # いまのタブを新しい窓 / N 番目の窓へ移す
-teleportty-wl msg move-window up|down                    # いまの窓の、一覧での位置(順番は共有される)
-teleportty-wl msg order                                  # すべての窓を、その順番で
-teleportty-wl msg reconnect                              # 待っている接続をいますぐ試す
-teleportty-wl --list-themes                              # `[theme] name` に書ける名前
+teleportty-wl msg new-window [NAME] | close-window | window N   # add a window (with a name) / close / make window N the target
+teleportty-wl msg show-window NAME|ID                    # open that window, or bring it forward
+teleportty-wl msg list-window                            # show the list of windows in a new window (as at start)
+teleportty-wl msg windows                                # the windows (open / closed, id, name, sessions)
+teleportty-wl msg open-window NAME|ID                    # open a closed window
+teleportty-wl msg rename-window NAME                     # name of this window (shown at the right of the tab bar)
+teleportty-wl msg rename-tab [NAME]                      # name of this tab (without NAME: back to automatic)
+teleportty-wl msg forget-window NAME|ID                  # drop the record of a closed window (sessions stay)
+teleportty-wl msg delete-closed NAME|ID                  # delete a closed window with its sessions
+teleportty-wl msg delete-window                          # delete this window with its sessions
+teleportty-wl msg move-tab new|N                         # move this tab to a new window / to window N
+teleportty-wl msg move-window up|down                    # this window's place in the list (the order is shared)
+teleportty-wl msg order                                  # every window, in that order
+teleportty-wl msg reconnect                              # try waiting connections now
+teleportty-wl --list-themes                              # the names `[theme] name` takes
 teleportty-wl --version
-teleportty-wl msg rename-workspace NAME                  # ワークスペースの名前(デスクトップの窓の題に出る)
-teleportty-wl msg window-list                            # 一覧を画面に出す
-teleportty-wl msg open HOST SESSION    # HOST が local 以外なら ssh 経由
-teleportty-wl msg connect HOST         # HOST に新しいセッション。HOST をワークスペースのマシン一覧に足す
-teleportty-wl msg machines             # ワークスペースのマシン一覧
-teleportty-wl msg forget-machine HOST  # 一覧から外す
+teleportty-wl msg rename-workspace NAME                  # name of the workspace (in the title of the desktop's window)
+teleportty-wl msg window-list                            # show the list on screen
+teleportty-wl msg open HOST SESSION    # through ssh unless HOST is local
+teleportty-wl msg connect HOST         # a new session on HOST; adds HOST to the workspace's machines
+teleportty-wl msg machines             # the workspace's machines
+teleportty-wl msg forget-machine HOST  # take it off the list
 ```
 
-## パレット
+## Palette
 
-Ctrl+Shift+P か、タブバー右端の三本線のボタンで、窓の中央に開く。打った文字で絞り込み(とびとびでも可。空白で区切ると全部を含むもの)、
-↑↓ か Tab / Ctrl+N / Ctrl+P で選び、Enter で実行、Esc か外側のクリックで閉じる。マウスでも選べる。
+Ctrl+Shift+P, or the three-line button at the right of the tab bar, opens it in
+the middle of the window. Typing narrows the list (letters need not be
+adjacent; words separated by spaces must all match), Up/Down or Tab / Ctrl+N /
+Ctrl+P chooses, Enter runs, Esc or a click outside closes. The mouse works too.
 
-表示は英語(打って絞り込むので、変換の要らない文字にしてある)。
+- **Actions**: new tab, split, zoom, close a tab or window, rename the window or
+  the tab (asks for the name), move the tab to a new or another window, delete
+  the window (ends its sessions; asks first), start sharing (puts the UUID on
+  the clipboard and shows it) and stop it, rename the workspace, quit. The
+  assigned key is at the right.
+- **Sessions**: wherever a session is, in any tab of any window, choosing it
+  goes there. Those that rang the bell and wait are at the top.
+- **Sessions not shown**: zmx sessions of this machine that are shown nowhere.
+  Choosing one opens it in a new tab.
+- **Windows**: go to another open window, open a closed one, delete a closed
+  one with its sessions (asks first).
+- **Machines**: this machine, machines that have panes, the machines of the
+  workspace's list, and machines named in `~/.ssh/config`. Choosing one starts
+  a new session there. `Connect to machine...` takes a name (an ssh host alias,
+  or `user@host`), opens it, and adds the name to the workspace's list of
+  machines. The list holds names only and is shared with the workspace. How a
+  name is reached is for each device's ssh settings to say (`Host name` in
+  `~/.ssh/config`). `Forget machine ...` takes a name off the list (panes
+  stay). Typing `machine session` gives a session of that name.
 
-- **Actions**: 新しいタブ、分割、広げる、タブや窓を閉じる、窓の名前を変える(名前を聞かれる)、
-  タブを新しい窓や別の窓へ移す、窓の削除(セッションも終わる。聞き返される)、
-  共有の開始(UUID をクリップボードに入れて表示する)と停止、ワークスペースの名前を変える、終了。右端は割り当て済みのキー。
-- **Sessions**: どの窓のどのタブにあっても、選ぶとそこへ移る。ベルが鳴って待っているものは先頭に出る。
-- **Sessions not shown**: このマシンの zmx セッションのうち、どこにも表示していないもの。選ぶと新しいタブで開く。
-- **Windows**: 開いている別の窓へ移る、閉じた窓を開く、閉じた窓をセッションごと消す(聞き返される)。
-- **Machines**: このマシン、ペインのあるマシン、ワークスペースのマシン一覧にあるマシン、`~/.ssh/config` に名前の
-  あるマシン。選ぶとそこに新しいセッション。`Connect to machine...` は名前(ssh の設定名か `user@host`)を打って
-  開き、その名前をワークスペースのマシン一覧に足す。一覧は名前だけで、ワークスペースと一緒に共有される。
-  その名前でどう入るかは端末ごとの ssh の設定(`~/.ssh/config` の `Host 名前`)が決める。`Forget machine ...` で
-  一覧から外す(ペインは残る)。
-  `マシン名 セッション名` と打つと、その名前のセッション。
+Inside, it is `teleportty-wl palette`: the same executable running in a
+terminal (foot) of its own. So input methods and fonts work as in a terminal.
+It starts each time it is opened and ends when something is chosen (nothing
+stays running). What it knows is what `teleportty-wl msg palette-data` prints;
+what it does is `teleportty-wl msg ...`.
 
-中身は `teleportty-wl palette` という、同じ実行ファイルを専用の端末(foot)の中で動かしたもの。
-だから日本語入力やフォントは端末と同じに働く。開くたびに起動し、選ぶと終わる(常駐しない)。
-知っていることは `teleportty-wl msg palette-data` と同じ、することは `teleportty-wl msg ...` と同じ。
+## Sharing (the same workspace on another machine)
 
-## 共有(他のマシンで同じワークスペースを開く)
-
-窓・タブ・分割の構成(どのマシンのどのセッションがどこにあるか)だけを、暗号化して Nostr のリレーに置く。
-端末そのものは ssh で届く。形式は前身の teleportty と同じ(`teleportty/v2/index` と `teleportty/v2/window/<id>`)。
+Only the layout of windows, tabs and splits (which session of which machine is
+where) is put, encrypted, on Nostr relays. The terminals themselves come
+through ssh. The format is the predecessor's (`teleportty/v2/index` and
+`teleportty/v2/window/<id>`).
 
 ```sh
-teleportty-wl msg share          # いまのワークスペースを共有にする。UUID が出る
-teleportty-wl --open UUID        # 別のマシンで、その UUID のワークスペースを開く
-teleportty-wl msg sharing        # 状態(共有中か、補助プログラム、最後の公開が何台のリレーに通ったか)
-teleportty-wl msg unshare        # このマシンでの共有をやめる(リレーの上のものは残る)
+teleportty-wl msg share          # make this workspace shared; prints the UUID
+teleportty-wl --open UUID        # on another machine, open the workspace of that UUID
+teleportty-wl msg sharing        # state (shared or not, the helper, how many relays took the last publish)
+teleportty-wl msg unshare        # stop sharing on this machine (what is on the relays stays)
 ```
 
-- **UUID を知っていれば誰でも読めて書き換えられる。** 秘密として扱うこと。
-- `--open UUID` は、その UUID 専用の別プロセスとして動く(保存先と制御ソケットが別になり、手元のワークスペースと
-  混ざらない)。そちらを操作するときは `TELEPORTTY_INSTANCE=ws-<UUIDの先頭8桁> teleportty-wl msg ...`。
-  初めて開いたときは、リレーにあった窓の 1 つがそのまま最初の窓になり、残りは一覧(Ctrl+Shift+L)に入る。
-- 窓ごとに 1 つの文書で、それぞれ「改訂番号が大きいほうが勝つ」。別々の窓を別々のマシンで変えても両方残る。
-  同じ窓を同時に変えたときは、後から届いたほうになる。
-- 窓を閉じるのはそのマシンだけの話(他のマシンでは開いたまま)。窓の最後のセッションが終わるか
-  `forget-window` / `delete-window` / `delete-closed` すると、その窓はワークスペースから消える
-  (どのマシンでも。取り消せない)。消した印は半年覚えておく(古い写しがリレーに残っていても窓が戻らないように)。
-- ワークスペースの名前と、窓の並び順(一覧に出る順)も共有される。
-- 共有されないもの: どの窓が開いているか、いまのタブ、フォーカス、窓の大きさ。
-- リレーとの通信は別プロセス(同じ実行ファイルを `teleportty-wl sync UUID` として起動したもの。`ps` では
-  `teleportty-sync`)。teleportty-wl が終われば、どう終わっても一緒に終わる。落ちたときは間隔を空けて起動し直す。
-  共有していなければ起動しない。libcurl(8.11 以降、WebSocket 対応)を、この子プロセスだけが実行時に読み込む。
-  つながらないリレーは間隔を空けて試し直し、つながったときに最新の内容を送り直す。
-- リレーは設定ファイルの `[share] relays = ["wss://...", "wss://..."]` で決められる。書くと組み込みの一覧の
-  **代わり**になる(足されない)。書かなければ組み込みの一覧。同じワークスペースを開くマシン同士で 1 台も
-  重なっていないと同期しないので、どのマシンにも同じ一覧を書く。変えたら起動し直す。
-  いま使っている一覧の出どころは `msg sharing` の `relays` の行。環境変数 `TELEPORTTY_RELAYS`(カンマ区切り)があれば
-  それが先(試験用)。
-- 前身の teleportty にある Web ページのペインはここでは表示できない。それを含む窓は、開いている間は更新を受け取らない。
+- **Whoever knows the UUID can read and rewrite the workspace.** Treat it as a
+  secret.
+- `--open UUID` runs as a separate process for that UUID (its own state file
+  and control socket, never mixed with the local workspace). To address it:
+  `TELEPORTTY_INSTANCE=ws-<first 8 digits of the UUID> teleportty-wl msg ...`.
+  On the first open, one of the windows found on the relays becomes the first
+  window, and the rest go to the list (Ctrl+Shift+L).
+- One document per window, each "the higher revision wins". Changing different
+  windows on different machines keeps both. Changing the same window at the
+  same time keeps the one that arrives later.
+- Closing a window concerns that machine only (it stays open elsewhere). When a
+  window's last session ends, or with `forget-window` / `delete-window` /
+  `delete-closed`, the window leaves the workspace (on every machine; cannot be
+  undone). The mark of a deletion is remembered for half a year (so that an old
+  copy left on a relay does not bring the window back).
+- The workspace's name, its list of machines and the order of windows are
+  shared too.
+- Not shared: which windows are open, the current tab, focus, window sizes.
+- The relays are talked to by a separate process (the same executable started
+  as `teleportty-wl sync UUID`; `teleportty-sync` in `ps`). It ends with
+  teleportty-wl, however that ends. If it dies it is started again after a
+  pause. It is not started when nothing is shared. Only this child loads
+  libcurl (8.11 or later, with WebSocket) at run time. A relay that cannot be
+  reached is tried again after a pause, and gets the latest content when it
+  connects.
+- The relays can be set with `[share] relays = ["wss://...", "wss://..."]`.
+  That **replaces** the built-in list (it is not added to it). Machines that
+  open the same workspace must have at least one relay in common, so write the
+  same list on all of them. Restart after changing it. `msg sharing` says where
+  the list in use comes from (the `relays` line). The environment variable
+  `TELEPORTTY_RELAYS` (comma separated) goes first if set (for tests).
+- Web page panes of the predecessor cannot be shown here. A window that has one
+  does not take updates while it is open.
 
-## タブバー
+## Tab bar
 
-タブをクリックで切り替え。タブ右端の × か、タブの上での中クリックで閉じる(セッションも終わる)。
-最後のタブの右の + で新しいタブ。右端の三本線はパレット。
+Click a tab to switch. The x at a tab's right, or a middle click on the tab,
+closes it (and ends its sessions). The + after the last tab makes a new tab.
+The three lines at the right open the palette.
 
-## 他のマシンのペイン
+A tab shows the name given by hand (`Rename this tab...`), else the title its
+program set, else the session's name.
 
-`ssh` で `zmx attach` している。接続が切れると 1、2、4、8、15 秒、その後は 30 秒おきにつなぎ直す。
-待っているペインで Enter、`teleportty-wl msg reconnect`(操作 `reconnect`)、このマシンが眠りから
-覚めたときは、すぐに試す。切れたことに 10 秒ほどで気づくよう、ssh には
-`-o ServerAliveInterval=5 -o ServerAliveCountMax=2 -o ConnectTimeout=10` を付ける。
+## Panes on other machines
 
-## プログラムの状態(どのペインが待っているか)
+They run `zmx attach` through `ssh`. When the connection is lost it is tried
+again after 1, 2, 4, 8, 15 seconds and then every 30 seconds. Enter in a
+waiting pane, `teleportty-wl msg reconnect` (action `reconnect`), and this
+machine waking from sleep try at once. So that a lost connection is noticed
+within about 10 seconds, ssh is given
+`-o ServerAliveInterval=5 -o ServerAliveCountMax=2 -o ConnectTimeout=10`.
+Ctrl+C in a waiting pane closes it. When the session itself has ended, the
+pane closes.
 
-プログラムが端末に書く状態の通知を読んで、ペインごとに見せる。このマシンのペインも他のマシンのペインも同じ。
+## Program status (which pane is waiting)
 
-- **OSC 7501**(Program Status Protocol): `state` は `idle` `working` `blocked`(`kind` は `permission`
-  `question` `auth`)`done` `error` `clear`。`progress` は 0〜100、`msg` は base64 の 1 行。
-  (`id` で複数の記録を分ける使い方は見ていない。ペインにつき最後の 1 つ。)
-- **OSC 9;4**(ConEmu の進捗): 1・3 は working、2 は error、4 は paused、0 で消す。
-  そのペインが一度 OSC 7501 を送ったら、以後 OSC 9;4 は読まない。
+Status notes that programs write to the terminal are read and shown per pane,
+for panes of this machine and of other machines alike.
+
+- **OSC 7501** (Program Status Protocol): `state` is `idle`, `working`,
+  `blocked` (`kind`: `permission`, `question`, `auth`), `done`, `error`,
+  `clear`. `progress` is 0..100, `msg` one line in base64. (Several records
+  told apart by `id` are not followed: the last one per pane counts.)
+- **OSC 9;4** (ConEmu progress): 1 and 3 are working, 2 is error, 4 is paused,
+  0 clears. Once a pane has sent OSC 7501, its OSC 9;4 is no longer read.
 
 ```sh
 printf '\033]7501;state=working:progress=40\033\\'
@@ -230,171 +285,227 @@ printf '\033]7501;state=done\033\\'
 printf '\033]7501;state=clear\033\\'
 ```
 
-- ペインが複数あるタブでは、各ペインの上に 1 行(ホストとセッション、状態の語、プログラムの文)。
-  ペインが 1 つのタブには出ない(名前はタブにある)。
-- タブの印: 黄 = blocked、赤 = error、アクセント色 = まだ見ていない done、中抜き = working / 再接続中。
-- 見ていないペインが blocked / error / done になったら `notify-send` で 1 回知らせる(ペインにつき 2 秒に 1 回まで)。
-- Ctrl+Shift+A(`next_attention`、`teleportty-wl msg next-attention`)で、次に呼んでいるペインへ。
-  blocked、error、まだ見ていない done、ベルの順。どの窓のどのタブでも。パレットでも先頭に出る。
-- 消えるとき: プログラムが `clear` や別の状態を送ったとき、端末のリセット、接続が切れたとき。
-  新しいプロンプト(OSC 133;A)で working と blocked が、そのペインに何か打つと done と error が消える。
-- 通知の中身は信用しない: 長すぎるもの、制御文字のある文は捨てる。文は 200 バイトまで、文字として表示するだけ。
-- 保存も共有もしない。ペインをつなぐ前に出された状態は分からない(zmx は繰り返さない)。
-- `[attention] program_status = false` で読まない(このとき端末の出力はコンポジッターを通らない)。
+- In a tab with several panes, each pane has a line above it (host and
+  session, the word of the state, the program's text). A tab with one pane has
+  none (the name is on the tab).
+- The tab's mark: yellow = blocked, red = error, accent colour = a done not yet
+  seen, hollow = working / reconnecting.
+- When a pane that is not being looked at becomes blocked / error / done,
+  `notify-send` tells once (at most once per 2 seconds per pane).
+- Ctrl+Shift+A (`next_attention`, `teleportty-wl msg next-attention`) goes to
+  the next pane that calls: blocked, error, done not yet seen, bell, in that
+  order, in any tab of any window. They are at the top of the palette too.
+- It goes away when the program sends `clear` or another state, when the
+  terminal is reset, and when the connection is lost. A new prompt (OSC 133;A)
+  clears working and blocked; typing into the pane clears done and error.
+- The content of a note is not trusted: too long ones and texts with control
+  characters are dropped. A text is at most 200 bytes and is only shown as
+  characters.
+- Nothing of it is saved or shared. A state given before the pane was attached
+  is not known (zmx does not repeat it).
+- `[attention] program_status = false` stops the reading (the terminal's output
+  then does not pass through the compositor).
 
-仕組みは「境界の規則」の 3。
+How it works: rule 3 of "Boundary rules".
 
-## 設定
+## Settings
 
-`~/.config/teleportty/config.toml`(`TELEPORTTY_CONFIG` で別の場所)。前身の teleportty と同じファイルで、
-ここで意味のある項目だけを読む。使えない行は標準エラーに理由を出して飛ばす。
+`~/.config/teleportty/config.toml` (`TELEPORTTY_CONFIG` for another place). It
+is the predecessor's file, and only the entries that mean something here are
+read. A line that cannot be used is skipped, with the reason on standard error.
 
-| 項目 | 内容 |
+| Entry | Meaning |
 |---|---|
-| `[font] family / size` | 端末の文字(foot に渡す)。size は CSS px(16 = 12pt) |
-| `[ui.font] family / size` | タブバーの文字 |
-| `[theme] name` | Ghostty 形式のテーマ。絶対パスならそのファイル(`~/.config/teleportty/themes`、`~/.config/ghostty/themes`、`$XDG_DATA_DIRS/ghostty/themes`) |
-| `[theme] background / foreground / accent` | テーマより優先。タブバーの色はここから作る |
-| `[theme] inactive_opacity` | フォーカスのないペインの濃さ(0.5〜1.0) |
-| `[theme] opacity = 0.85` | 端末の地の濃さ(0〜1、既定は 1 = 透けない)。1 未満で後ろのデスクトップが透ける。デスクトップが `ext-background-effect-v1` を持っていれば(KDE Plasma 6 など)、後ろをぼかすよう頼む。ぼかすのはデスクトップで、ここは GPU を使わない。タブバーとパレットは透けない |
-| `[terminal] command` | 新しいセッションが最初に動かすコマンド(他のマシンのセッションにも渡る) |
-| `[keys] "キー" = "操作"` | 既定に重ねる。`"none"` で外す。操作: `new_tab` `close_tab` `next_tab` `previous_tab` `last_tab` `goto_tab N` `new_split right|down` `palette` `goto_split left|right|up|down` `toggle_split_zoom` `new_window` `close_window` `window_list` `rename_window` `delete_window` `move_tab` `move_tab new` `reconnect` `next_attention` `quit` |
-| `[attention] program_status = false` | プログラムの状態を読まない |
-| `[share] relays = ["wss://…"]` | 共有に使うリレー(組み込みの一覧の代わり) |
-| `[session] attach = "zmx attach {name}"` | セッションにつなぐコマンド(下の「セッションの道具」) |
-| `[session] kill = "zmx kill {name}"` | セッションを終わらせるコマンド。`""` で何もしない |
-| `[session] list = "zmx ls --short"` | このマシンのセッションの名前を 1 行に 1 つ出すコマンド。`""` で無し |
-| `[update] check = false` | 新しい版を見に行かない |
-| `[start] windows = "restore"` | 起動時に一覧を出さず、前回開いていた窓を戻す |
-| `[ssh] reconnect = false` | 他のマシンのペインが切れたとき、自分ではつなぎ直さず Enter を待つ |
-| `[ssh] keepalive = false` | ssh に `ServerAliveInterval=5` などを付けない(ssh の設定に任せる) |
-| `[keyboard] layout / variant / options / model` | キー配列(xkb)。無ければシステム既定 |
-| `[ui] scale` | 表示倍率を固定(無ければ外側のデスクトップに合わせる) |
-| `[input] fcitx5 = false` | fcitx5 に接続しない |
+| `[ui.font] family / size` | the text of the tab bar and of the panes' lines |
+| `[theme] name` | a theme in Ghostty's format; an absolute path names the file (`~/.config/teleportty/themes`, `~/.config/ghostty/themes`, `$XDG_DATA_DIRS/ghostty/themes`). Used for the tab bar, the panes' lines, the dividers and the palette (not for the terminals) |
+| `[theme] background / foreground / accent` | override the theme. The tab bar's colours are made from these |
+| `[theme] inactive_opacity` | how strong a pane without focus stays (0.5..1.0) |
+| `[theme] blur = true` | ask the desktop to blur what is behind the window (where it has `ext-background-effect-v1`, such as KDE Plasma 6). For terminals made translucent with `alpha` in `foot.ini`. The desktop does the blurring; no GPU is used here |
+| `[terminal] command` | what a new session runs first (also given to sessions on other machines) |
+| `[keys] "key" = "action"` | on top of the defaults; `"none"` removes. Actions: `new_tab` `close_tab` `next_tab` `previous_tab` `last_tab` `goto_tab N` `new_split right|down` `palette` `goto_split left|right|up|down` `toggle_split_zoom` `new_window` `close_window` `window_list` `rename_window` `delete_window` `move_tab` `move_tab new` `reconnect` `next_attention` `quit` |
+| `[attention] program_status = false` | do not read program status |
+| `[share] relays = ["wss://…"]` | the relays for sharing (instead of the built-in list) |
+| `[session] attach = "zmx attach {name}"` | the command that attaches to a session ("The session tool" below) |
+| `[session] kill = "zmx kill {name}"` | the command that ends a session; `""` does nothing |
+| `[session] list = "zmx ls --short"` | the command that prints this machine's session names, one per line; `""` for none |
+| `[update] check = false` | do not look for new versions |
+| `[start] windows = "restore"` | at start, bring back the windows open last time instead of the list |
+| `[ssh] reconnect = false` | when a pane on another machine is cut off, wait for Enter instead of reconnecting |
+| `[ssh] keepalive = false` | do not give ssh `ServerAliveInterval=5` and the like (leave it to the ssh settings) |
+| `[keyboard] layout / variant / options / model` | key layout (xkb); the system default without it |
+| `[ui] scale` | fix the scale (otherwise the outer desktop's) |
+| `[input] fcitx5 = false` | do not connect to fcitx5 |
 
-## 環境変数
+### The terminals' fonts and colours are in foot.ini
 
-| 変数 | 既定 | 内容 |
+The terminal's (foot's) settings are left alone. Fonts, colours, translucency
+(`alpha`), padding, scrollback lines and so on are written in foot's own
+`~/.config/foot/foot.ini` (`man foot.ini`; a file of colours can be read in
+with a line like `include=/usr/share/foot/themes/nord`). Nothing is laid under
+a pane, so with `alpha` the desktop behind shows through. `[theme]` colours
+only what is drawn here (tab bar, the panes' lines, dividers, palette); to
+match the terminals, write both. `[font]` and `[theme] opacity` of the
+predecessor's `config.toml` are skipped here.
+
+The only thing foot is told is `bell.urgent=yes` (so that the bell of a
+terminal nobody is looking at arrives as a call for attention). The palette is
+a part of this program, so it is given its colours and padding.
+
+## Environment variables
+
+| Variable | Default | Meaning |
 |---|---|---|
-| `TELEPORTTY_INSTANCE` | main | 別々に動かす複製の名前(ソケットと状態ファイルが分かれる) |
-| `TELEPORTTY_CONFIG` | `~/.config/teleportty/config.toml` | 設定ファイル |
-| `TELEPORTTY_STATE` | `~/.local/state/teleportty-wl/<instance>.json` | 構成の保存先 |
-| `TELEPORTTY_PREFIX` | teleportty | 新しいセッション名 `PREFIX-N` |
-| `TELEPORTTY_SCALE` | (外側に合わせる) | 表示倍率を固定 |
-| `TELEPORTTY_FONT` | (設定に従う) | タブバーの文字(fontconfig の書式) |
-| `TELEPORTTY_FCITX5` | (接続する) | `off` で fcitx5 に接続しない |
+| `TELEPORTTY_INSTANCE` | main | the name of a copy that runs separately (its own socket and state file) |
+| `TELEPORTTY_CONFIG` | `~/.config/teleportty/config.toml` | the settings file |
+| `TELEPORTTY_STATE` | `~/.local/state/teleportty-wl/<instance>.json` | where the layout is saved |
+| `TELEPORTTY_PREFIX` | teleportty | new sessions are named `PREFIX-N` |
+| `TELEPORTTY_SCALE` | (the outer desktop's) | fix the scale |
+| `TELEPORTTY_FONT` | (from the settings) | the tab bar's font (fontconfig syntax) |
+| `TELEPORTTY_FCITX5` | (connect) | `off`: do not connect to fcitx5 |
 
-## 画面なしで試す
+## Trying it without a screen
 
 ```sh
 export TELEPORTTY_INSTANCE=test TELEPORTTY_PREFIX=tp2test TELEPORTTY_STATE=/tmp/tp2.json TELEPORTTY_CONFIG=/dev/null
 WLR_BACKENDS=headless ./zig-out/bin/teleportty-wl &
 teleportty-wl msg split right
-WAYLAND_DISPLAY=wayland-N wtype 'echo hi' -k Return   # キー入力(N は起動時の表示)
+WAYLAND_DISPLAY=wayland-N wtype 'echo hi' -k Return   # key input (N is printed at start)
 WAYLAND_DISPLAY=wayland-N grim shot.png
 ```
 
-## 日本語入力・クリップボード・復元
+## Input methods, clipboard, restoring
 
-- **日本語入力**: 起動時に、動いている fcitx5 へ D-Bus(`OpenWaylandConnection`)でこの窓への接続を頼む。
-  変換中の文字は端末内に、候補はカーソルの下に出る。`TELEPORTTY_FCITX5=off` で無効。
-  候補のパネルはデスクトップのポップアップ(xdg_popup)として出し、位置はデスクトップが決める
-  (窓の外にはみ出してよく、画面の端では上に回る・横にずれる)。パネル本体の下には端末の背景色の
-  板を敷くので、半透明のテーマでも端末の文字は透けない。このパネルはクリックを受けない
-  (候補はキーで選ぶ)。ポップアップの親にする窓の `xdg_surface` を wlroots は渡してくれないので、
-  wlroots 0.20 の内部の並びから読み、照合が合わなければ窓の中に描く(下に余地がなければ上)。
-- **クリップボード**: 外側のデスクトップと双方向に共有する(ext-data-control-v1)。中身は貼り付け時に
-  初めて流れる。プライマリ選択(マウスで選択 → 中クリックで貼り付け)も同じ仕組みで双方向に共有する。
-  外側に ext-data-control-v1 が無い場合も、ペイン同士の中クリック貼り付けは使える。
-- **復元**: タブ・分割・フォーカス・窓の大きさをワークスペースごとの状態ファイル
-  (`~/.local/state/teleportty-wl/main.json` など)に保存し、窓を開いたときに同じセッションにつなぎ直す。
-  窓ごとに id と名前を持ち、閉じた窓も記録に残る。起動時は一覧から選ぶ(`[start] windows = "restore"` なら
-  終了時に開いていた窓が戻る)。動いている間は、閉じた窓を一覧(Ctrl+Shift+L)かパレットから開く。
-  Ctrl+Shift+Q・SIGTERM では状態が残る。セッションが全部終わった窓は記録からも消える。
-  窓 1 つ分の形式は前身の teleportty のウィンドウ記録(`tabs[].layout` の `pane` / `split`)と同じ。
-- **他のマシンのペイン**: ssh の接続が切れてもペインは残り、待ち時間を延ばしながら(1, 4, 9 … 最大 30 秒)
-  自動でつなぎ直す。Enter ですぐ再接続、Ctrl+C で閉じる。セッション自体が終わったときはペインが閉じる。
-  生きている接続の確認に `ServerAliveInterval=15` を付けている。
-- **ベル**: 見ていない端末がベルを鳴らすと、そのタブに印が付く(フォーカスすると消える)。窓ごと見ていない
-  ときは外側のデスクトップにも注意を求める(タスクバーの強調など)。foot の `bell.urgent` を使っている。
-  OSC 777 / 99 の通知は foot が自分でデスクトップ通知にする。
-- **窓のタイトル**: いまの端末のタイトル(無ければセッション名)が外側の窓のタイトルになる。
-- **境界のドラッグ**: ペインの境界をマウスでつかんで比率を変えられる。
-- **キー配列**: 外側のデスクトップの配列をそのまま使う(`[keyboard] layout` を書けばそちら)。
-- **キーリピート**: 速さと待ち時間も外側のデスクトップの設定に従う(変えればその場で追従)。
-  デスクトップが知らせてこない環境では毎秒 25 回 / 600 ms。
-- **表示倍率**: 外側のデスクトップが窓に望む倍率(fractional-scale-v1)に合わせて描き、viewporter で
-  窓の見かけの大きさを保つ。途中で変わっても追従する。
+- **Input methods**: at start, a running fcitx5 is asked over D-Bus
+  (`OpenWaylandConnection`) to connect to this window. The text being composed
+  is shown in the terminal and the candidates below the cursor.
+  `TELEPORTTY_FCITX5=off` disables it. The candidate panel is shown as a popup
+  of the desktop (xdg_popup) and the desktop decides its place (it may reach
+  outside the window; at a screen edge it flips above or slides sideways). The
+  panel takes no clicks (choose candidates with keys). wlroots does not hand
+  out the `xdg_surface` of the window that must be the popup's parent, so it is
+  read from the layout of a wlroots 0.20 internal structure; if the checks do
+  not match, the panel is drawn inside the window (above the cursor when there
+  is no room below).
+- **Clipboard**: shared both ways with the outer desktop (ext-data-control-v1).
+  Content flows only when something is pasted. The primary selection (select
+  with the mouse, paste with a middle click) is shared the same way. Without
+  ext-data-control-v1 outside, middle-click paste between panes still works.
+- **Restoring**: tabs, splits, focus and window size are saved in the
+  workspace's state file (`~/.local/state/teleportty-wl/main.json` and so on),
+  and opening a window attaches to the same sessions again. Each window has an
+  id and a name, and closed windows stay on record. At start you choose from
+  the list (with `[start] windows = "restore"` the windows open at the last
+  quit come back). While running, closed windows are opened from the list
+  (Ctrl+Shift+L) or the palette. State is kept on Ctrl+Shift+Q and SIGTERM. A
+  window whose sessions have all ended leaves the record. One window's format
+  is the predecessor's window record (`pane` / `split` in `tabs[].layout`).
+- **Bell**: when a terminal that is not being looked at rings the bell, its tab
+  gets a mark (gone on focus). When the whole window is not being looked at,
+  the outer desktop is asked for attention too (a highlighted task bar entry,
+  for example). This uses foot's `bell.urgent`. OSC 777 / 99 notifications are
+  turned into desktop notifications by foot itself.
+- **Window title**: the current terminal's title (or the session's name)
+  becomes the outer window's title.
+- **Dragging dividers**: the border between panes can be dragged to change the
+  ratio.
+- **Key layout**: the outer desktop's layout is used as it is (or
+  `[keyboard] layout` if written).
+- **Key repeat**: rate and delay follow the outer desktop's setting (and follow
+  a change at once). Where the desktop does not say: 25 per second / 600 ms.
+- **Scale**: drawn at the scale the outer desktop wants for the window
+  (fractional-scale-v1), with viewporter keeping the window's apparent size.
+  Changes are followed.
 
-## ソース
+## Source
 
-| ファイル | 内容 |
+| File | Content |
 |---|---|
-| `src/main.zig` | コンポジッター本体、タブと分割、キー、制御ソケット、保存と復元 |
-| `src/text.zig` | タブバーの描画(fcft + pixman) |
-| `src/ime.zig` | 入力メソッドの中継(input-method-v2 ↔ text-input-v3) |
-| `src/clip.zig` | 外側とのクリップボード・プライマリ選択の共有 |
-| `src/hostscale.zig` | 外側の表示倍率と、どの窓にキーボードがあるかの取得 |
-| `src/config.zig` | 設定ファイルと Ghostty 形式テーマの読み込み |
-| `src/palette.zig` | パレット `teleportty-wl palette` の中身(端末の中で動く。エスケープシーケンスを直接書く) |
-| `src/tty.zig` | 端末の出力を途中で読むスレッドと、そのための `teleportty-wl pane`(プログラムの状態の通知を取り出す) |
-| `src/sync.zig` | 共有の子プロセスの起動と、そことのパイプ(コンポジッター側) |
-| `src/relay.zig` | 共有の子プロセス `teleportty-wl sync UUID` の中身。リレーとの WebSocket(libcurl) |
-| `nostr/` | 共有の暗号だけ(Rust、nostr クレート)。静的ライブラリとしてリンクする 4 つの関数 |
+| `src/main.zig` | the compositor, tabs and splits, keys, control socket, saving and restoring |
+| `src/text.zig` | drawing the tab bar (fcft + pixman) |
+| `src/ime.zig` | relaying the input method (input-method-v2 ↔ text-input-v3) |
+| `src/clip.zig` | sharing clipboard and primary selection with the outside |
+| `src/hostscale.zig` | the outer desktop's scale, which window has the keyboard, the candidate popup |
+| `src/config.zig` | reading the settings file and themes in Ghostty's format |
+| `src/palette.zig` | the palette `teleportty-wl palette` (runs in a terminal; writes escape sequences itself) |
+| `src/tty.zig` | the thread that reads a terminal's output on its way, and `teleportty-wl pane` for it (takes out the program status notes) |
+| `src/sync.zig` | starting the sharing child, and the pipe to it (compositor side) |
+| `src/relay.zig` | the sharing child `teleportty-wl sync UUID`: WebSocket to the relays (libcurl) |
+| `src/update.zig` | looking for and applying updates |
+| `nostr/` | only the crypto of sharing (Rust, the nostr crate): four functions linked as a static library |
 
-### 境界の規則
+### Boundary rules
 
-主軸は Zig。他の言語やプロセス、スレッドを足すときは、次の 3 つの規則で決める。
+The main axis is Zig. Adding another language, process or thread is decided by
+these three rules.
 
-**1. コンポジッターのプロセスにリンクしてよい他言語のコードは、純粋な計算だけ。**
-入出力をしない、スレッドや非同期ランタイムを持たない、状態を持たない、失敗は戻り値で返す(外から来た
-データで落ちない)、確保したメモリはそのライブラリの解放関数で返す。いま該当するのは `nostr/` の
-`tn_keys` `tn_pubkey` `tn_seal` `tn_open`(と解放の `tn_free` `tn_keys_free`)だけ。
+**1. Foreign code linked into the compositor process may only compute.**
+No I/O, no threads or async runtime, no state; failure is a return value (data
+from outside must not crash it); memory it allocates goes back through its own
+free function. At present that is `tn_keys`, `tn_pubkey`, `tn_seal`, `tn_open`
+of `nostr/` (and `tn_free`, `tn_keys_free`).
 
-**2. 外の世界を待つもの(ネットワーク、DNS、TLS)、自前のスレッドを持つもの、信用できない入力を大きな
-ライブラリで処理するものは、子プロセスに出す。** 子プロセスとの約束:
+**2. What waits for the outside world (network, DNS, TLS), what has threads of
+its own, and what handles untrusted input with a large library goes into a
+child process.** The contract with a child:
 
-- つなぐのは stdin/stdout のパイプだけ。JSON を 1 行ずつ(形式は `src/relay.zig` の冒頭)。
-- パイプが閉じたら子は終わる。デーモン化しない。ソケットも PID ファイルも作らない。
-- 子は状態もファイルも持たない。保存するのはコンポジッターだけ。
-- コンポジッターは子を待たない。落ちたら間隔を空けて起動し直す。
-- 子は同じ実行ファイルの別の起動の仕方にする(版がずれない、置き場所を探さない)。
-- やりとりの単位は「文書」。どれを採用するかの判断はコンポジッター、通信の知識は子。
+- Only stdin/stdout pipes connect them. JSON, one line each (the format is at
+  the top of `src/relay.zig`).
+- The child ends when the pipe closes. It does not daemonize. No sockets, no
+  PID files.
+- The child holds no state and no files. Only the compositor saves.
+- The compositor does not wait for the child. If it dies it is started again
+  after a pause.
+- The child is another way of starting the same executable (versions cannot
+  drift, nothing to locate).
+- The unit of exchange is a "document". Which one to adopt is the compositor's
+  decision; the knowledge of the network is the child's.
 
-**3. コンポジッターの中のスレッドは、バイトを運ぶことと、その中から決まった形を切り出すことだけ。**
-いま該当するのは `src/tty.zig` の 1 本(ペインの端末とそのプログラムの間)。約束:
+**3. A thread inside the compositor only carries bytes and cuts fixed shapes
+out of them.** At present that is the one in `src/tty.zig` (between a pane's
+terminal and its program). The contract:
 
-- Zig だけで書く。ライブラリを呼ばない。切り出したものの解釈はメインスレッドがする。
-- 伸びるものを持たない。バッファ・組の数・メインへの列は固定長で、入らない通知は捨て、
-  端末のデータはカーネルの中で待たせる。
-- メインと共有するのはそのファイルの中のものだけ(ロック 1 つ)。知らせは eventfd 1 つ。
-- プロセスは増やさない。`teleportty-wl pane` は foot に起動された直後に端末を差し替えて
-  `zmx attach`(や ssh)そのものになる。差し替えられなければ、そのまま動く(通知が読めないだけ)。
+- Zig only. It calls no library. What it cut out is interpreted by the main
+  thread.
+- Nothing that grows: buffers, the number of pairs and the queue to the main
+  thread are fixed in size; a note that does not fit is dropped, and terminal
+  data waits in the kernel.
+- What is shared with the main thread is in that file only (one lock). The
+  signal is one eventfd.
+- No more processes: `teleportty-wl pane`, right after foot starts it, puts
+  itself between the terminal and becomes `zmx attach` (or ssh) itself. If it
+  cannot, things run as they are (only the notes cannot be read).
 
-## セッションの道具
+## The session tool
 
-セッションを保つのは zmx だが、呼び方は設定にある。3 つともシェルのコマンド行で、`{name}` がセッションの名前に
-置き換わる(名前は英数字と `-` `_` `.` だけ)。
+Sessions are kept by zmx, but how it is called is in the settings. All three
+are shell command lines in which `{name}` is replaced by the session's name
+(names are letters, digits and `-` `_` `.` only).
 
 ```toml
 [session]
-attach = "zmx attach {name}"     # 新しいセッションでは、この後ろに [terminal] command の語が付く
-kill   = "zmx kill {name}"       # タブを閉じたとき、窓を消したとき
-list   = "zmx ls --short"        # 新しい名前を決めるときと、パレットの「表示していないセッション」
+attach = "zmx attach {name}"     # for a new session, the words of [terminal] command follow
+kill   = "zmx kill {name}"       # when a tab is closed or a window deleted
+list   = "zmx ls --short"        # for choosing a new name, and the palette's "Sessions not shown"
 ```
 
-tmux なら `attach = "tmux new-session -A -s {name}"`、`kill = "tmux kill-session -t {name}"`、
-`list = "tmux ls -F '#S'"`。別の道具に替えるときに、その道具に求めること:
+For tmux: `attach = "tmux new-session -A -s {name}"`,
+`kill = "tmux kill-session -t {name}"`, `list = "tmux ls -F '#S'"`. What is
+asked of another tool:
 
-- 同じ名前でもう一度つなぐと、同じセッションに戻る(復元、共有、ssh のつなぎ直しがこれに頼る)。
-- attach のコマンドが終わるのは、セッションが終わったとき。終わるとペインが閉じる
-  (切り離しただけで終わる道具だと、そこでペインが閉じる)。
-- 他のマシンのペインでは、同じコマンド行を ssh の先で実行する。どのマシンでも同じ道具が要る。
-- 共有されるのはマシンの名前とセッションの名前だけ。共有する相手も同じ道具を設定しておく
-  (前身の teleportty は zmx に固定)。
+- Attaching again under the same name returns to the same session (restoring,
+  sharing and ssh reconnection rely on it).
+- The attach command ends when the session ends. The pane closes then (with a
+  tool that ends on detaching, the pane closes there).
+- For panes on other machines the same command line runs at the far end of ssh.
+  Every machine needs the same tool.
+- Only machine names and session names are shared. Whoever shares the workspace
+  sets up the same tool (the predecessor is fixed to zmx).
 
-## まだ無いもの
+## Not there yet
 
-前身の teleportty のアプリ本体と同じワークスペースを開いての動作確認(文書の読み書きは互換)、別のマシン同士での確認。
+A check with the predecessor's application open on the same workspace (reading
+and writing the documents is compatible), and a check between two real
+machines.
 
-公開リレーを通した共有は `tools/public-relay-test.sh` で確かめられる(試験用のインスタンス 2 つ。使い捨ての UUID)。
+Sharing through the public relays can be checked with
+`tools/public-relay-test.sh` (two test instances and a throw-away UUID).

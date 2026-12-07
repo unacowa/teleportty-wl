@@ -842,8 +842,8 @@ const Pane = struct {
     app_id: [:0]const u8,
     tree: *wlr.SceneTree,
     dim: *wlr.SceneRect,
-    back: *wlr.SceneRect,
-    /// The lines to the neighbours, only with translucent terminals.
+    /// The lines to the neighbours (the right one and the lower one; at the
+    /// window's edge they fall outside it).
     edge_r: ?*wlr.SceneRect = null,
     edge_b: ?*wlr.SceneRect = null,
     toplevel: ?*Toplevel = null,
@@ -898,25 +898,25 @@ const remote_script =
     \\    "PATH=\"\$HOME/.local/bin:\$HOME/bin:\$PATH\"; exec $attach$cmd"
     \\  st=$?
     \\  if [ "$st" -eq 127 ] || [ "$st" -eq 126 ]; then
-    \\    printf '\r\n\033[33m[teleportty] %s でセッションのコマンドを実行できませんでした (終了コード %s)。Enter で閉じます\033[0m\r\n' "$host" "$st"
+    \\    printf '\r\n\033[33m[teleportty] could not run the session command on %s (exit code %s). Enter closes\033[0m\r\n' "$host" "$st"
     \\    read -r _
     \\  fi
     \\  [ "$st" -eq 255 ] || exit "$st"
     \\  if [ "$n" -eq 0 ] && [ $(( $(date +%s) - start )) -le 30 ]; then
-    \\    printf '\r\n\033[33m[teleportty] %s に入れませんでした。この端末からは別の名前や経路で入るマシンなら、~/.ssh/config に Host %s を書いて行き先を指定してください\033[0m\r\n' "$host" "$host"
+    \\    printf '\r\n\033[33m[teleportty] could not reach %s. If this device reaches that machine by another name or route, say where it is with a Host %s entry in ~/.ssh/config\033[0m\r\n' "$host" "$host"
     \\  fi
     \\  [ $(( $(date +%s) - start )) -gt 30 ] && n=0
     \\  case $((n + 1)) in 1) wait=1;; 2) wait=2;; 3) wait=4;; 4) wait=8;; 5) wait=15;; *) wait=30;; esac
     \\  case $opts in *r*) ;; *) wait=0;; esac
     \\  stty sane 2>/dev/null
     \\  printf '\033[?1049l\033[?1000l\033[?1002l\033[?1003l\033[?1006l\033[?2004l\033[?25h\033[0m'
-    \\  printf '\033]2;%s (切断)\007' "$label"
+    \\  printf '\033]2;%s (disconnected)\007' "$label"
     \\  printf '\033]9911;away\033\\'
     \\  n=$((n + 1))
     \\  if [ "$wait" -gt 0 ]; then
-    \\    printf '\r\n\033[33m[teleportty] %s との接続が切れました。%s 秒後に再接続します (Enter: すぐ再接続 / Ctrl+C: 閉じる)\033[0m\r\n' "$host" "$wait"
+    \\    printf '\r\n\033[33m[teleportty] lost the connection to %s. Reconnecting in %s s (Enter: now / Ctrl+C: close)\033[0m\r\n' "$host" "$wait"
     \\  else
-    \\    printf '\r\n\033[33m[teleportty] %s との接続が切れました (Enter: 再接続 / Ctrl+C: 閉じる)\033[0m\r\n' "$host"
+    \\    printf '\r\n\033[33m[teleportty] lost the connection to %s (Enter: reconnect / Ctrl+C: close)\033[0m\r\n' "$host"
     \\  fi
     \\  seen=; [ -r "$stamp" ] && read -r seen < "$stamp"
     \\  left=$wait; last=$(date +%s)
@@ -1234,7 +1234,7 @@ const Window = struct {
         const hs = server.host_scale orelse return;
         if (window.host != null or !hs.ready() or !window.wlr_output.isWl()) return;
         window.host = hostscale.Surface.create(hs, window.wlr_output.wlGetSurface(), window, onHostScale) catch return;
-        if (cfg.opacity < 1) _ = hostscale.blurBehind(hs, window.wlr_output.wlGetSurface());
+        if (cfg.blur) _ = hostscale.blurBehind(hs, window.wlr_output.wlGetSurface());
         // Until now the buffer size was the window size.
         window.logical_w = @intFromFloat(@round(@as(f32, @floatFromInt(window.wlr_output.width)) / server.scale));
         window.logical_h = @intFromFloat(@round(@as(f32, @floatFromInt(window.wlr_output.height)) / server.scale));
@@ -1642,7 +1642,6 @@ const Server = struct {
             .overlay = try scene.tree.createSceneTree(),
         };
         try server.ime.init(wl_server, server.seat, server.overlay);
-        server.ime.plate = look.bg;
         server.ime.outside = .{ .ctx = server, .show = imePanelShow, .hide = imePanelHide };
         server.virtual_keyboard_mgr.events.new_virtual_keyboard.add(&server.new_virtual_keyboard);
 
@@ -1880,8 +1879,9 @@ const Server = struct {
         var state = wlr.Output.State.init();
         defer state.finish();
         state.setEnabled(true);
-        // translucent terminals need a window buffer with alpha (ARGB8888)
-        if (cfg.opacity < 1) state.setRenderFormat(0x34325241);
+        // Whether a terminal is translucent is foot's to say, so the window
+        // buffer always has alpha (ARGB8888).
+        state.setRenderFormat(0x34325241);
         if (wlr_output.preferredMode()) |mode| {
             state.setMode(mode);
         } else {
@@ -1910,18 +1910,20 @@ const Server = struct {
             .server = server,
             .wlr_output = wlr_output,
             .tree = tree,
-            .bg = try tree.createSceneRect(0, 0, &look.divider.floats(1)),
+            .bg = try tree.createSceneRect(0, 0, &look.bg.floats(1)),
             .bar = try tree.createSceneBuffer(null),
         };
-        // Translucent terminals ([theme] opacity). The scene clears what
-        // nothing opaque covers to opaque black, so instead of the opaque
-        // ground there is one transparent pixel stretched over
-        // more than the window and declared opaque: the scene then copies it
-        // (alpha 0) and translucent terminals blend over it. Larger than the
-        // window so that rounding at a fractional scale never leaves an edge
-        // uncovered (an edge would turn the copy into a blend, which is
-        // nothing at alpha 0, and the last frame would show through).
-        if (cfg.opacity < 1) {
+        // Nothing is laid under the panes: how much of the desktop shows
+        // through a terminal is foot's to say (alpha in foot.ini). The scene
+        // clears what nothing opaque covers to opaque black, so there is one
+        // transparent pixel stretched over more than the window and declared
+        // opaque: the scene then copies it (alpha 0) and translucent
+        // terminals blend over it. Larger than the window so that rounding
+        // at a fractional scale never leaves an edge uncovered (an edge would
+        // turn the copy into a blend, which is nothing at alpha 0, and the
+        // last frame would show through). `bg` is the ground of a window
+        // that has no panes (the list of windows).
+        {
             window.bg.node.setEnabled(false);
             const px = try text.Canvas.create(1, 1);
             defer px.drop();
@@ -2052,7 +2054,6 @@ const Server = struct {
 
         argv.appendSlice(a, &.{ "footclient", "-s", server.foot_socket, "-a", pane.app_id, "-T", pane.label(&title_buf) }) catch return;
         footOptions(a, &argv) catch return;
-        if (cfg.opacity < 1) argv.appendSlice(a, &.{ "-o", std.fmt.allocPrint(a, "colors-dark.alpha={d:.3}", .{cfg.opacity}) catch return }) catch return;
 
         {
             // It starts by way of this same program (tty.zig), which gives
@@ -2100,45 +2101,12 @@ const Server = struct {
         _ = std.c.write(fd, text_.ptr, text_.len);
     }
 
-    /// The settings that are foot's to apply, as `-o` overrides of its own file.
+    /// What foot is told on top of its own file (foot.ini), which is
+    /// otherwise left alone: fonts, colours and alpha are written there.
     fn footOptions(a: std.mem.Allocator, argv: *std.ArrayList([]const u8)) !void {
         // The bell of a terminal nobody is looking at reaches us as a request
         // for attention.
         try argv.appendSlice(a, &.{ "-o", "bell.urgent=yes" });
-        if (cfg.font_family != null or cfg.font_size != null) {
-            // foot takes a list of fontconfig patterns; every one needs its size.
-            const pt = (cfg.font_size orelse 14.67) * 0.75;
-            var list: std.ArrayList(u8) = .empty;
-            var it = std.mem.tokenizeScalar(u8, cfg.font_family orelse "monospace", ',');
-            while (it.next()) |fam| {
-                const piece = try std.fmt.allocPrint(a, "{s}{s}:size={d:.2}", .{ if (list.items.len > 0) "," else "", std.mem.trim(u8, fam, " "), pt });
-                try list.appendSlice(a, piece);
-            }
-            try argv.appendSlice(a, &.{ "-o", try std.fmt.allocPrint(a, "font={s}", .{list.items}) });
-        }
-        const th = cfg.theme;
-        const hex = struct {
-            fn f(al: std.mem.Allocator, c: Rgb) ![]const u8 {
-                return std.fmt.allocPrint(al, "{x:0>2}{x:0>2}{x:0>2}", .{ c.r, c.g, c.b });
-            }
-        }.f;
-        const pairs = [_]struct { []const u8, ?Rgb }{
-            .{ "background", th.background },          .{ "foreground", th.foreground },
-            .{ "selection-background", th.selection_bg }, .{ "selection-foreground", th.selection_fg },
-        };
-        for (pairs) |p| {
-            const c = p[1] orelse continue;
-            try argv.appendSlice(a, &.{ "-o", try std.fmt.allocPrint(a, "colors-dark.{s}={s}", .{ p[0], try hex(a, c) }) });
-        }
-        for (th.palette, 0..) |pc, i| {
-            const c = pc orelse continue;
-            const name = if (i < 8) "regular" else "bright";
-            try argv.appendSlice(a, &.{ "-o", try std.fmt.allocPrint(a, "colors-dark.{s}{d}={s}", .{ name, i % 8, try hex(a, c) }) });
-        }
-        if (th.cursor) |c| {
-            const t = th.cursor_text orelse th.background orelse Rgb.hex(0x000000);
-            try argv.appendSlice(a, &.{ "-o", try std.fmt.allocPrint(a, "colors-dark.cursor={s} {s}", .{ try hex(a, t), try hex(a, c) }) });
-        }
     }
 
     // ------------------------------------------------------------ panes, tabs
@@ -2272,21 +2240,12 @@ const Server = struct {
             .session = name,
             .app_id = try std.fmt.allocPrintSentinel(gpa, "teleportty/{s}/{s}", .{ host, name }, 0),
             .tree = tree,
-            .back = try tree.createSceneRect(0, 0, &look.bg.floats(1)),
             .label_buf = try tree.createSceneBuffer(null),
             .dim = try tree.createSceneRect(0, 0, &look.dim),
             .fresh = session == null,
         };
-        if (cfg.opacity < 1) {
-            // The window's ground is transparent then: the lines between
-            // panes are drawn here (the right one and the lower one; at the
-            // window's edge they fall outside it), and the pane's own ground
-            // is as translucent as the terminal will be and goes away when
-            // the terminal is there.
-            pane.back.setColor(&look.bg.floats(cfg.opacity));
-            pane.edge_r = try tree.createSceneRect(gap, 0, &look.divider.floats(1));
-            pane.edge_b = try tree.createSceneRect(0, gap, &look.divider.floats(1));
-        }
+        pane.edge_r = try tree.createSceneRect(gap, 0, &look.divider.floats(1));
+        pane.edge_b = try tree.createSceneRect(0, gap, &look.divider.floats(1));
         node.* = .{ .kind = .{ .leaf = pane } };
         return pane;
     }
@@ -2699,7 +2658,6 @@ const Server = struct {
         const lh: i32 = if (box.height > 3 * label_height) pane.tab.label_h else 0;
         pane.tree.node.setPosition(box.x, box.y);
         pane.dim.setSize(box.width, box.height);
-        pane.back.setSize(box.width, box.height);
         if (pane.edge_r) |e| {
             e.setSize(gap, box.height);
             e.node.setPosition(box.width, 0);
@@ -2775,6 +2733,7 @@ const Server = struct {
         window.width = w;
         window.height = h;
         window.bg.setSize(w, h);
+        window.bg.node.setEnabled(window.listing);
         // Outputs sit side by side in one coordinate space; closing one moves the rest.
         var where: wlr.Box = undefined;
         server.output_layout.getBox(window.wlr_output, &where);
@@ -4378,10 +4337,19 @@ const Server = struct {
         var argv: std.ArrayList([]const u8) = .empty;
         argv.appendSlice(a, &.{ "footclient", "-s", server.foot_socket, "-a", palette_app_id, "-T", "teleportty" }) catch return;
         footOptions(a, &argv) catch return;
-        // The colours of the tab bar, and room around the text.
+        // The palette is a part of ours, not a terminal of the user's: the
+        // colours of the tab bar (opaque, in either of foot's two themes),
+        // and room around the text.
         const bar = look.bar;
+        const fg = look.fg;
+        for ([_][]const u8{ "dark", "light" }) |th| {
+            argv.appendSlice(a, &.{
+                "-o", std.fmt.allocPrint(a, "colors-{s}.background={x:0>2}{x:0>2}{x:0>2}", .{ th, bar.r, bar.g, bar.b }) catch return,
+                "-o", std.fmt.allocPrint(a, "colors-{s}.foreground={x:0>2}{x:0>2}{x:0>2}", .{ th, fg.r, fg.g, fg.b }) catch return,
+                "-o", std.fmt.allocPrint(a, "colors-{s}.alpha=1.0", .{th}) catch return,
+            }) catch return;
+        }
         argv.appendSlice(a, &.{
-            "-o", std.fmt.allocPrint(a, "colors-dark.background={x:0>2}{x:0>2}{x:0>2}", .{ bar.r, bar.g, bar.b }) catch return,
             "-o", "pad=18x14",
             self_exe, "palette",
         }) catch return;
@@ -4645,9 +4613,9 @@ const Server = struct {
         const pad = px(12, scale);
         canvas.fill(0, 0, cw, ch, look.divider);
         canvas.fill(b, b, cw - 2 * b, ch - 2 * b, look.bar);
-        _ = canvas.text(font, "閉じた窓  (↑↓ 選ぶ / Enter 開く / Esc やめる)", pad, b, rh, cw - pad, look.fg_dim);
+        _ = canvas.text(font, "Closed windows  (Up/Down choose / Enter open / Esc cancel)", pad, b, rh, cw - pad, look.fg_dim);
         if (n == 0) {
-            _ = canvas.text(font, "閉じた窓はありません", pad, b + rh, rh, cw - pad, look.fg_dim);
+            _ = canvas.text(font, "No closed windows", pad, b + rh, rh, cw - pad, look.fg_dim);
         }
         for (server.detached.items, 0..) |r, i| {
             const y = b + rh * @as(i32, @intCast(i + 1));
@@ -5020,8 +4988,9 @@ const Server = struct {
         const window = pane.tab.window;
         const t = pane.toplevel orelse return null;
         if (!t.mapped) return null;
-        const px = lx - @as(f64, @floatFromInt(window.x + pane.box.x));
-        const py = ly - @as(f64, @floatFromInt(window.y + pane.box.y));
+        // (the terminal lies below the pane's line, when there is one)
+        const px = lx - @as(f64, @floatFromInt(window.x + pane.box.x + t.scene_tree.node.x));
+        const py = ly - @as(f64, @floatFromInt(window.y + pane.box.y + t.scene_tree.node.y));
         var sx: f64 = 0;
         var sy: f64 = 0;
         const surface = t.xdg_toplevel.base.surfaceAt(px, py, &sx, &sy) orelse return null;
@@ -5598,7 +5567,6 @@ const Toplevel = struct {
         };
         toplevel.pane = pane;
         pane.toplevel = toplevel;
-        if (cfg.opacity < 1) pane.back.node.setEnabled(false);
         toplevel.scene_tree.node.reparent(pane.tree);
         toplevel.scene_tree.node.setPosition(0, 0);
         toplevel.scene_tree.node.setEnabled(true);
@@ -5645,7 +5613,6 @@ const Toplevel = struct {
         const pane = toplevel.pane;
         if (pane) |p| {
             p.toplevel = null;
-            if (cfg.opacity < 1) p.back.node.setEnabled(true);
         }
         gpa.destroy(toplevel);
         if (pane) |p| {

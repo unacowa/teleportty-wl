@@ -44,10 +44,6 @@ pub const Ime = struct {
     overlay: *wlr.SceneTree,
     /// Layout position of the focused surface, and the window it must stay in.
     origin: Origin = .{ .x = 0, .y = 0, .max_w = 0, .max_h = 0 },
-    /// Colour put under the body of a popup, so that a translucent one (the
-    /// input method's theme decides) is not read against the terminal's text.
-    /// The owner sets it after init.
-    plate: text.Rgb = .{ .r = 0, .g = 0, .b = 0 },
     /// The owner sets it after init, or leaves it.
     outside: ?Outside = null,
 
@@ -224,15 +220,13 @@ pub const Ime = struct {
             gpa.destroy(popup);
             return;
         };
-        // (the plate first: it lies under the surface)
-        const plate = tree.createSceneBuffer(null) catch null;
         _ = tree.createSceneSubsurfaceTree(wlr_popup.surface) catch {
             tree.node.destroy();
             gpa.destroy(popup);
             return;
         };
-        popup.* = .{ .ime = ime, .wlr = wlr_popup, .tree = tree, .plate = plate };
-        popup.drawPlate();
+        popup.* = .{ .ime = ime, .wlr = wlr_popup, .tree = tree };
+        popup.readPixels();
         ime.popups.append(gpa, popup) catch {};
         wlr_popup.events.destroy.add(&popup.destroy);
         wlr_popup.surface.events.commit.add(&popup.commit);
@@ -352,10 +346,9 @@ const TextInput = struct {
 const Popup = struct {
     ime: *Ime,
     wlr: *wlr.InputPopupSurfaceV2,
-    /// holds the plate and, above it, the popup's surface
+    /// holds the popup's surface
     tree: *wlr.SceneTree,
-    plate: ?*wlr.SceneBuffer,
-    /// The popup over its plate, for showing it outside the window.
+    /// The popup's picture, for showing it outside the window.
     pixels: ?*text.Canvas = null,
     serial: u32 = 0,
     /// shown outside the window at the moment
@@ -366,7 +359,7 @@ const Popup = struct {
 
     fn handleCommit(listener: *wl.Listener(*wlr.Surface), _: *wlr.Surface) void {
         const popup: *Popup = @fieldParentPtr("commit", listener);
-        popup.drawPlate();
+        popup.readPixels();
         popup.ime.placePopups();
         // Shown outside, the surface is not in the scene, which would tell
         // the input method when its picture has been used.
@@ -377,62 +370,28 @@ const Popup = struct {
         }
     }
 
-    /// Make the plate in the shape of the popup's body: opaque where the
-    /// popup is more than faintly there, nothing under its shadow and round
-    /// corners. Needs the popup's pixels, which only a renderer that keeps
-    /// them in memory hands out; with another one there is no plate.
-    fn drawPlate(popup: *Popup) void {
-        const plate = popup.plate orelse return;
-        const surface = popup.wlr.surface;
-        const texture = if (surface.buffer) |b| b.texture else null;
-        const canvas = made: {
-            const t = texture orelse break :made null;
-            const c = text.Canvas.create(@intCast(t.width), @intCast(t.height)) catch break :made null;
-            if (!t.readPixels(&.{
-                .data = @ptrCast(c.data.ptr),
-                .format = 0x34325241, // ARGB8888
-                .stride = t.width * 4,
-                .dst_x = 0,
-                .dst_y = 0,
-                .src_box = .{ .x = 0, .y = 0, .width = 0, .height = 0 },
-            })) {
-                c.drop();
-                break :made null;
-            }
-            break :made c;
-        };
+    /// Keep a copy of the popup's picture, for showing it outside the
+    /// window. Needs a renderer that keeps pixels in memory; with another
+    /// one the popup stays inside the window.
+    fn readPixels(popup: *Popup) void {
         if (popup.pixels) |old| old.drop();
         popup.pixels = null;
         popup.serial +%= 1;
-        const c = canvas orelse {
-            plate.setBuffer(null);
+        if (popup.ime.outside == null) return;
+        const t = (popup.wlr.surface.buffer orelse return).texture orelse return;
+        const c = text.Canvas.create(@intCast(t.width), @intCast(t.height)) catch return;
+        if (!t.readPixels(&.{
+            .data = @ptrCast(c.data.ptr),
+            .format = 0x34325241, // ARGB8888
+            .stride = t.width * 4,
+            .dst_x = 0,
+            .dst_y = 0,
+            .src_box = .{ .x = 0, .y = 0, .width = 0, .height = 0 },
+        })) {
+            c.drop();
             return;
-        };
-        defer c.drop();
-        const whole = if (popup.ime.outside != null) text.Canvas.create(c.width, c.height) catch null else null;
-        const rgb = popup.ime.plate;
-        for (c.data, 0..) |*px, i| {
-            // from a quarter of full strength up, reaching opaque at a half
-            // (a ramp instead of a step keeps round corners smooth)
-            const src = px.*;
-            const a: u32 = src >> 24;
-            const k: u32 = @min(255, (a -| 64) * 4);
-            px.* = k << 24 | (rgb.r * k / 255) << 16 | (rgb.g * k / 255) << 8 | (rgb.b * k / 255);
-            if (whole) |w| {
-                // the popup over the plate
-                const rest = 255 - a;
-                var out: u32 = 0;
-                inline for (.{ 24, 16, 8, 0 }) |shift| {
-                    const s: u32 = (src >> shift) & 0xff;
-                    const p: u32 = (px.* >> shift) & 0xff;
-                    out |= @as(u32, @min(255, s + p * rest / 255)) << shift;
-                }
-                w.data[i] = out;
-            }
         }
-        popup.pixels = whole;
-        plate.setBuffer(&c.base);
-        plate.setDestSize(surface.current.width, surface.current.height);
+        popup.pixels = c;
     }
 
     fn handleDestroy(listener: *wl.Listener(void)) void {
