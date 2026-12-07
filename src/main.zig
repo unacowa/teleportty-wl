@@ -1035,6 +1035,10 @@ const Window = struct {
     height: i32 = 0,
     /// The outer window (Wayland backend only), and its size in the desktop's units.
     host: ?*hostscale.Surface = null,
+    /// Where the tab bar shows the note about a release, in buffer pixels
+    /// (both 0: not shown). A click there acts on it.
+    note_x0: i32 = 0,
+    note_x1: i32 = 0,
     /// What the window is known by: the id never changes, the name is the
     /// user's to choose.
     id_buf: [64]u8 = undefined,
@@ -2804,12 +2808,17 @@ const Server = struct {
                 name_x = right - pad - m.width;
                 _ = canvas.text(font, window.name(), name_x, 0, bh, right, look.fg_dim);
             }
-            // A newer release (the palette has the action).
+            // A newer release: a click on the note acts on it (the palette
+            // has the action too).
             var note_buf: [64]u8 = undefined;
             const note = server.updateNote(&note_buf);
             const nm = font.measure(note, bw);
+            window.note_x0 = 0;
+            window.note_x1 = 0;
             if (note.len > 0 and nm.bytes == note.len and used + pad + nm.width + pad <= name_x) {
                 _ = canvas.text(font, note, name_x - pad - nm.width, 0, bh, name_x, look.accent);
+                window.note_x0 = name_x - pad - nm.width - @divTrunc(pad, 2);
+                window.note_x1 = name_x - @divTrunc(pad, 2);
             }
         }
         {
@@ -3586,6 +3595,8 @@ const Server = struct {
     fn onUpdateGone(ctx: *anyopaque) void {
         const server: *Server = @ptrCast(@alignCast(ctx));
         server.updater = null;
+        // (the note said "Updating")
+        if (!server.leaving) for (server.windows.items) |w| server.drawBar(w);
     }
 
     fn onUpdateLine(ctx: *anyopaque, line: []const u8) void {
@@ -3609,12 +3620,28 @@ const Server = struct {
         for (server.windows.items) |w| server.drawBar(w);
     }
 
+    /// A click on the note in the tab bar: fetch the release that is known,
+    /// or, once it is installed, start again as it.
+    fn noteClicked(server: *Server) void {
+        switch (server.update_state) {
+            .none => {},
+            .available => if (server.updater == null) {
+                server.updateRun("apply");
+                for (server.windows.items) |w| server.drawBar(w);
+            },
+            .installed => server.restartNow(),
+        }
+    }
+
     /// What the tab bar says about it ("" for nothing).
     fn updateNote(server: *Server, buf: []u8) []const u8 {
         const v = server.update_version[0..server.update_version_len];
         return switch (server.update_state) {
             .none => "",
-            .available => std.fmt.bufPrint(buf, "Update v{s}", .{v}) catch "",
+            .available => if (server.updater != null)
+                std.fmt.bufPrint(buf, "Updating to v{s}...", .{v}) catch ""
+            else
+                std.fmt.bufPrint(buf, "Update v{s}", .{v}) catch "",
             .installed => std.fmt.bufPrint(buf, "Restart to apply v{s}", .{v}) catch "",
         };
     }
@@ -4959,7 +4986,12 @@ const Server = struct {
                     const xi: i32 = @intFromFloat(@max(0, x));
                     const end = tw * @as(i32, @intCast(n));
                     if (xi >= end) {
-                        if (xi < end + bar_plus and event.button == btn_left) server.run(.new_tab);
+                        const xp: i32 = @intFromFloat(x * server.scale);
+                        if (xi < end + bar_plus and event.button == btn_left) {
+                            server.run(.new_tab);
+                        } else if (event.button == btn_left and xp >= window.note_x0 and xp < window.note_x1) {
+                            server.noteClicked();
+                        }
                         return;
                     }
                     const i: usize = @intCast(@divTrunc(xi, tw));
