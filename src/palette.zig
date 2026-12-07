@@ -832,6 +832,7 @@ fn escape() void {
         0x7f, 0x08 => kill(wordBack(cursor), cursor),
         else => {},
     }
+    if (intro == ']') return oscReply();
     if (intro != '[' and intro != 'O') return;
     var params: [32]u8 = undefined;
     var n: usize = 0;
@@ -855,6 +856,14 @@ fn escape() void {
         _ = it.next();
         const y = std.fmt.parseInt(usize, it.next() orelse "", 10) catch return;
         if (b & 64 != 0) return step(if (b & 1 != 0) 1 else -1);
+        if (b & 0x43 == 1) {
+            // The middle button: paste the primary selection. The terminal
+            // gives the click to us (we asked for the mouse), so it is asked
+            // for the selection (OSC 52); the answer comes as input.
+            const want = "\x1b]52;p;?\x1b\\";
+            if (final == 'M' and b & 32 == 0) _ = std.c.write(1, want.ptr, want.len);
+            return;
+        }
         const row = rowAt(y) orelse return;
         sel = row;
         // The left button, let go over a thing: that one.
@@ -878,6 +887,50 @@ fn escape() void {
         },
         else => {},
     }
+}
+
+/// The terminal's answer to a question about a selection (OSC 52): its text
+/// goes in at the cursor, as one line.
+fn oscReply() void {
+    var buf: [8192]u8 = undefined;
+    var n: usize = 0;
+    while (waitInput(50)) {
+        const b = readByte() orelse return;
+        if (b == 0x07) break;
+        if (b == '\\' and n > 0 and buf[n - 1] == 0x1b) {
+            n -= 1;
+            break;
+        }
+        // (too long: not taken at all)
+        if (n == buf.len) {
+            while (waitInput(50)) if ((readByte() orelse return) == 0x07) return;
+            return;
+        }
+        buf[n] = b;
+        n += 1;
+    }
+    var it = std.mem.splitScalar(u8, buf[0..n], ';');
+    if (!std.mem.eql(u8, it.next() orelse "", "52")) return;
+    _ = it.next();
+    const b64 = it.next() orelse return;
+    var text: [6144]u8 = undefined;
+    const dec = std.base64.standard.Decoder;
+    const len = dec.calcSizeForSlice(b64) catch return;
+    if (len > text.len) return;
+    dec.decode(text[0..len], b64) catch return;
+    // one line: what ends a line becomes a space, other control characters go
+    var kept: usize = 0;
+    for (text[0..len]) |c| {
+        if (c == '\n' or c == '\t') {
+            text[kept] = ' ';
+            kept += 1;
+        } else if (c >= 0x20 and c != 0x7f) {
+            text[kept] = c;
+            kept += 1;
+        }
+    }
+    const clean = std.mem.trim(u8, text[0..kept], " ");
+    if (clean.len > 0 and std.unicode.utf8ValidateSlice(clean)) insert(clean);
 }
 
 fn key(b: u8) void {

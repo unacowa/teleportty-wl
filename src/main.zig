@@ -59,7 +59,7 @@ const btn_middle = 0x112;
 const btn_left = 0x110;
 const bar_height = 28;
 /// The button at the right end of the tab bar (opens the palette).
-const version = "0.1.7" ++ (if (@import("build_options").release) "" else "-dev");
+const version = "0.1.8" ++ (if (@import("build_options").release) "" else "-dev");
 const bar_button = 34;
 /// The "+" after the last tab, and the "x" at the right end of a tab.
 const bar_plus = 30;
@@ -4351,6 +4351,9 @@ const Server = struct {
         }
         argv.appendSlice(a, &.{
             "-o", "pad=18x14",
+            // (the palette copies with OSC 52, and asks for the primary
+            // selection with it on a middle click)
+            "-o", "security.osc52=enabled",
             self_exe, "palette",
         }) catch return;
         if (start) |st| argv.append(a, st) catch return;

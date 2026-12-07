@@ -171,6 +171,7 @@ Ctrl+Shift+P, or the three-line button at the right of the tab bar, opens it in
 the middle of the window. Typing narrows the list (letters need not be
 adjacent; words separated by spaces must all match), Up/Down or Tab / Ctrl+N /
 Ctrl+P chooses, Enter runs, Esc or a click outside closes. The mouse works too.
+A middle click pastes the primary selection into the field.
 
 - **Actions**: new tab, split, zoom, close a tab or window, rename the window or
   the tab (asks for the name), move the tab to a new or another window, delete
