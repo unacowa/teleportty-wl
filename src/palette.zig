@@ -76,6 +76,8 @@ var keys: std.StringHashMapUnmanaged([]const u8) = .empty;
 /// The machines a new session can be asked for on: this one, those that
 /// have a pane, those ssh has a name for.
 var hosts: std.ArrayList([]const u8) = .empty;
+/// The workspace's own list of machines (shared with it).
+var machines: std.ArrayList([]const u8) = .empty;
 
 var c_fg: Rgb = .{ .r = 0xe4, .g = 0xe5, .b = 0xe7 };
 var c_dim: Rgb = .{ .r = 0x8b, .g = 0x8d, .b = 0x93 };
@@ -213,6 +215,8 @@ fn load() bool {
         } else if (eq(u8, f[0], "update")) {
             if (eq(u8, f[1], "available")) update_item = .{ .kind = .action, .title = fmt("Update to v{s}", .{f[2]}), .detail = "downloads it; applied at the next start", .cmd = "update apply" };
             if (eq(u8, f[1], "installed")) update_item = .{ .kind = .action, .title = fmt("Restart to apply v{s}", .{f[2]}), .detail = "sessions keep running", .alias = "update", .cmd = "restart" };
+        } else if (eq(u8, f[0], "machine")) {
+            if (f[1].len > 0) machines.append(arena, f[1]) catch {};
         } else if (eq(u8, f[0], "sessions")) {
             list_cmd = f[1];
         } else if (eq(u8, f[0], "workspace")) {
@@ -264,6 +268,7 @@ fn load() bool {
     add(.{ .kind = .action, .title = "Close tab", .detail = "ends its sessions", .cmd = "close-tab" });
     add(.{ .kind = .action, .title = "New window...", .cmd = "new-window", .ask = "Name of the new window (empty: window N)", .ask_empty = true });
     add(.{ .kind = .action, .title = "Rename this window...", .cmd = "rename-window", .ask = "New name" });
+    add(.{ .kind = .action, .title = "Rename this tab...", .cmd = "rename-tab", .ask = "Name of the tab (empty: what its terminal shows)", .ask_empty = true });
     add(.{ .kind = .action, .title = "Move tab to new window", .cmd = "move-tab new" });
     for (windows.items) |w| {
         if (!w.open or w.rest.len > 0) continue;
@@ -329,10 +334,15 @@ fn load() bool {
 
     addHost(hostname);
     for (panes.items) |p| addHost(p.host);
+    for (machines.items) |m| addHost(m);
     sshHosts();
     for (hosts.items) |h| {
         const here = std.mem.eql(u8, h, hostname);
         add(.{ .kind = .host, .title = fmt("New session on {s}", .{h}), .detail = if (here) "this machine" else "over ssh", .cmd = fmt("open {s}", .{h}) });
+    }
+    add(.{ .kind = .host, .title = "Connect to machine...", .detail = "a new session there; the machine joins the workspace's list", .cmd = "connect", .ask = "Machine (a name ssh knows, or user@host)" });
+    for (machines.items) |m| {
+        add(.{ .kind = .action, .title = fmt("Forget machine {s}", .{m}), .detail = "off the workspace's list; its panes stay", .cmd = fmt("forget-machine {s}", .{m}) });
     }
 
     for (windows.items) |w| {

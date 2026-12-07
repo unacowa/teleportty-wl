@@ -125,6 +125,7 @@ teleportty-wl msg list-window                            # 窓の一覧を、新
 teleportty-wl msg windows                                # 窓の一覧(open / closed、id、名前、セッション)
 teleportty-wl msg open-window NAME|ID                    # 閉じた窓を開く
 teleportty-wl msg rename-window NAME                     # いまの窓の名前(タブバー右端に出る)
+teleportty-wl msg rename-tab [NAME]                      # いまのタブの名前(NAME なしで自動に戻す)
 teleportty-wl msg forget-window NAME|ID                  # 閉じた窓の記録を消す(セッションはそのまま)
 teleportty-wl msg delete-closed NAME|ID                  # 閉じた窓を、そのセッションごと消す
 teleportty-wl msg delete-window                          # いまの窓を、そのセッションごと消す
@@ -137,6 +138,9 @@ teleportty-wl --version
 teleportty-wl msg rename-workspace NAME                  # ワークスペースの名前(デスクトップの窓の題に出る)
 teleportty-wl msg window-list                            # 一覧を画面に出す
 teleportty-wl msg open HOST SESSION    # HOST が local 以外なら ssh 経由
+teleportty-wl msg connect HOST         # HOST に新しいセッション。HOST をワークスペースのマシン一覧に足す
+teleportty-wl msg machines             # ワークスペースのマシン一覧
+teleportty-wl msg forget-machine HOST  # 一覧から外す
 ```
 
 ## パレット
@@ -152,7 +156,11 @@ Ctrl+Shift+P か、タブバー右端の三本線のボタンで、窓の中央�
 - **Sessions**: どの窓のどのタブにあっても、選ぶとそこへ移る。ベルが鳴って待っているものは先頭に出る。
 - **Sessions not shown**: このマシンの zmx セッションのうち、どこにも表示していないもの。選ぶと新しいタブで開く。
 - **Windows**: 開いている別の窓へ移る、閉じた窓を開く、閉じた窓をセッションごと消す(聞き返される)。
-- **Machines**: このマシン、ペインのあるマシン、`~/.ssh/config` に名前のあるマシン。選ぶとそこに新しいセッション。
+- **Machines**: このマシン、ペインのあるマシン、ワークスペースのマシン一覧にあるマシン、`~/.ssh/config` に名前の
+  あるマシン。選ぶとそこに新しいセッション。`Connect to machine...` は名前(ssh の設定名か `user@host`)を打って
+  開き、その名前をワークスペースのマシン一覧に足す。一覧は名前だけで、ワークスペースと一緒に共有される。
+  その名前でどう入るかは端末ごとの ssh の設定(`~/.ssh/config` の `Host 名前`)が決める。`Forget machine ...` で
+  一覧から外す(ペインは残る)。
   `マシン名 セッション名` と打つと、その名前のセッション。
 
 中身は `teleportty-wl palette` という、同じ実行ファイルを専用の端末(foot)の中で動かしたもの。

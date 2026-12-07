@@ -59,7 +59,7 @@ const btn_middle = 0x112;
 const btn_left = 0x110;
 const bar_height = 28;
 /// The button at the right end of the tab bar (opens the palette).
-const version = "0.1.6" ++ (if (@import("build_options").release) "" else "-dev");
+const version = "0.1.7" ++ (if (@import("build_options").release) "" else "-dev");
 const bar_button = 34;
 /// The "+" after the last tab, and the "x" at the right end of a tab.
 const bar_plus = 30;
@@ -902,6 +902,9 @@ const remote_script =
     \\    read -r _
     \\  fi
     \\  [ "$st" -eq 255 ] || exit "$st"
+    \\  if [ "$n" -eq 0 ] && [ $(( $(date +%s) - start )) -le 30 ]; then
+    \\    printf '\r\n\033[33m[teleportty] %s に入れませんでした。この端末からは別の名前や経路で入るマシンなら、~/.ssh/config に Host %s を書いて行き先を指定してください\033[0m\r\n' "$host" "$host"
+    \\  fi
     \\  [ $(( $(date +%s) - start )) -gt 30 ] && n=0
     \\  case $((n + 1)) in 1) wait=1;; 2) wait=2;; 3) wait=4;; 4) wait=8;; 5) wait=15;; *) wait=30;; esac
     \\  case $opts in *r*) ;; *) wait=0;; esac
@@ -1018,7 +1021,64 @@ const Tab = struct {
     zoom: bool = false,
     /// How high the panes' label lines are here (0: there are none).
     label_h: i32 = 0,
+    /// The name given by hand ("" for none: the tab is called after what
+    /// its terminal shows).
+    name_buf: [64]u8 = undefined,
+    name_len: usize = 0,
+
+    fn name(tab: *const Tab) []const u8 {
+        return tab.name_buf[0..tab.name_len];
+    }
+
+    /// NEW is "" or passes textOk.
+    fn setName(tab: *Tab, new: []const u8) void {
+        if (new.len > tab.name_buf.len) return;
+        @memcpy(tab.name_buf[0..new.len], new);
+        tab.name_len = new.len;
+    }
+
+    /// The name out of a saved or shared tab, if it has a good one.
+    fn nameFrom(tab: *Tab, tv: std.json.Value) void {
+        if (tv != .object) return;
+        const v = tv.object.get("name") orelse return;
+        if (v == .string and textOk(v.string)) tab.setName(v.string);
+    }
+
+    /// What the tab is called: the name given by hand, else the title its
+    /// focused terminal's program has set (behind the machine's name, for a
+    /// terminal elsewhere), else the session.
+    fn text(tab: *const Tab, buf: []u8) []const u8 {
+        if (tab.name_len > 0) return tab.name();
+        const pane = tab.focus orelse return "";
+        var label_buf: [160]u8 = undefined;
+        const label = pane.label(&label_buf);
+        if (pane.toplevel) |t| if (t.xdg_toplevel.title) |z| {
+            // foot starts with the title we gave it: only what a program set counts.
+            const title = std.mem.span(z);
+            if (title.len > 0 and !std.mem.eql(u8, title, label)) {
+                // (ours with a note behind it, as while a connection is down)
+                if (std.mem.startsWith(u8, title, label)) return std.fmt.bufPrint(buf, "{s}", .{title}) catch label_copy(buf, label);
+                if (pane.isLocal()) return std.fmt.bufPrint(buf, "{s}", .{title}) catch title[0..@min(title.len, buf.len)];
+                return std.fmt.bufPrint(buf, "{s}: {s}", .{ pane.host, title }) catch label_copy(buf, label);
+            }
+        };
+        return label_copy(buf, label);
+    }
+
+    fn label_copy(buf: []u8, label: []const u8) []const u8 {
+        const n = @min(buf.len, label.len);
+        @memcpy(buf[0..n], label[0..n]);
+        return buf[0..n];
+    }
 };
+
+/// A name a person gives (to a window, to a tab): 1 to 64 bytes of UTF-8
+/// that go into JSON as they are.
+fn textOk(s: []const u8) bool {
+    if (s.len == 0 or s.len > 64) return false;
+    for (s) |ch| if (ch < 0x20 or ch == '"' or ch == '\\' or ch == 0x7f) return false;
+    return std.unicode.utf8ValidateSlice(s);
+}
 
 /// One window on the desktop = one output of this compositor.
 const Window = struct {
@@ -2083,6 +2143,59 @@ const Server = struct {
 
     // ------------------------------------------------------------ panes, tabs
 
+    /// A machine as ssh is told it: a name of its configuration, or
+    /// user@host. (The same rule as the earlier teleportty's.)
+    fn hostOk(s: []const u8) bool {
+        if (s.len == 0 or s.len > 64 or s[0] == '-') return false;
+        for (s) |c| {
+            if (!std.ascii.isAlphanumeric(c) and std.mem.indexOfScalar(u8, "-_.@:[]%", c) == null) return false;
+        }
+        return true;
+    }
+
+    /// The workspace's machines (its shared list; the names only: how to
+    /// reach one is each device's own, in its ssh configuration).
+    fn machines(server: *Server, a: std.mem.Allocator) []const []const u8 {
+        var list: std.ArrayList([]const u8) = .empty;
+        if (server.ws.hosts.len == 0) return &.{};
+        const parsed = std.json.parseFromSliceLeaky(std.json.Value, a, server.ws.hosts, .{}) catch return &.{};
+        if (parsed != .array) return &.{};
+        for (parsed.array.items) |v| {
+            if (v == .string and hostOk(v.string)) list.append(a, v.string) catch {};
+        }
+        return list.items;
+    }
+
+    fn machineHas(server: *Server, host: []const u8) bool {
+        var arena = std.heap.ArenaAllocator.init(gpa);
+        defer arena.deinit();
+        for (server.machines(arena.allocator())) |h| if (std.mem.eql(u8, h, host)) return true;
+        return false;
+    }
+
+    /// Put HOST on the workspace's list of machines, or take it off.
+    fn machineSet(server: *Server, host: []const u8, on: bool) void {
+        if (!hostOk(host) or server.machineHas(host) == on) return;
+        var arena = std.heap.ArenaAllocator.init(gpa);
+        defer arena.deinit();
+        var text_list: std.ArrayList(u8) = .empty;
+        defer text_list.deinit(gpa);
+        text_list.append(gpa, '[') catch return;
+        var first = true;
+        for (server.machines(arena.allocator())) |h| {
+            if (!on and std.mem.eql(u8, h, host)) continue;
+            text_list.print(gpa, "{s}\"{s}\"", .{ if (first) "" else ",", h }) catch return;
+            first = false;
+        }
+        if (on) text_list.print(gpa, "{s}\"{s}\"", .{ if (first) "" else ",", host }) catch return;
+        text_list.append(gpa, ']') catch return;
+        const new = gpa.dupe(u8, text_list.items) catch return;
+        if (server.ws.hosts.len > 0) gpa.free(server.ws.hosts);
+        server.ws.hosts = new;
+        server.saveNow();
+        server.syncSoon();
+    }
+
     fn validName(s: []const u8) bool {
         if (s.len == 0 or s.len > 64 or s[0] == '-') return false;
         for (s) |c| {
@@ -2426,7 +2539,7 @@ const Server = struct {
     }
 
     fn endSession(host: []const u8, session: []const u8) void {
-        if (!validName(host) or !validName(session)) return;
+        if (!hostOk(host) or !validName(session)) return;
         var arena = std.heap.ArenaAllocator.init(gpa);
         defer arena.deinit();
         if (cfg.session_kill.len == 0) return;
@@ -2748,9 +2861,9 @@ const Server = struct {
                     canvas.fill(x0, bh - px(2, scale), tab_w, px(2, scale), look.accent);
                 }
                 const font = server.font orelse continue;
-                const pane = tab.focus orelse continue;
-                var buf: [160]u8 = undefined;
-                const name = pane.label(&buf);
+                if (tab.focus == null) continue;
+                var buf: [400]u8 = undefined;
+                const name = tab.text(&buf);
                 const max_x = x0 + tab_w - (if (closable) px(tab_close, scale) else pad);
                 if (closable) {
                     // The "x": two diagonals of small squares.
@@ -2783,17 +2896,7 @@ const Server = struct {
                     }
                     start += d + px(7, scale);
                 }
-                var pen = canvas.text(font, name, start, 0, bh, max_x, if (active) look.fg else look.fg_dim);
-                if (pane.toplevel) |t| {
-                    if (t.xdg_toplevel.title) |title_z| {
-                        const title = std.mem.span(title_z);
-                        // foot starts with the title we gave it; show only what a program set.
-                        if (title.len > 0 and !std.mem.eql(u8, title, name)) {
-                            pen += px(8, scale);
-                            _ = canvas.text(font, title, pen, 0, bh, max_x, look.fg_dim);
-                        }
-                    }
-                }
+                _ = canvas.text(font, name, start, 0, bh, max_x, if (active) look.fg else look.fg_dim);
             }
         }
 
@@ -3064,14 +3167,9 @@ const Server = struct {
     fn nameWindow(server: *Server, window: *Window) void {
         if (!window.wlr_output.isWl()) return;
         var buf: [200]u8 = undefined;
-        var label_buf: [160]u8 = undefined;
+        var text_buf: [400]u8 = undefined;
         var what: []const u8 = "";
-        if (window.currentTab()) |tab| if (tab.focus) |pane| {
-            what = pane.label(&label_buf);
-            if (pane.toplevel) |t| if (t.xdg_toplevel.title) |z| {
-                if (std.mem.span(z).len > 0) what = std.mem.span(z);
-            };
-        };
+        if (window.currentTab()) |tab| what = tab.text(&text_buf);
         if (what.len > 150) {
             var n: usize = 150;
             while (n > 0 and what[n] & 0xc0 == 0x80) n -= 1;
@@ -3808,7 +3906,9 @@ const Server = struct {
         var first = true;
         for (window.tabs.items) |tab| {
             const root = tab.root orelse continue;
-            out.print("{s}{{\"layout\": ", .{if (first) "" else ", "});
+            out.print("{s}{{", .{if (first) "" else ", "});
+            if (tab.name_len > 0) out.print("\"name\": \"{s}\", ", .{tab.name()});
+            out.print("\"layout\": ", .{});
             first = false;
             saveNode(root, out);
             out.print("}}", .{});
@@ -3968,7 +4068,11 @@ const Server = struct {
                 if (t != .object) continue;
                 const layout_text = std.json.Stringify.valueAlloc(gpa, t.object.get("layout") orelse continue, .{}) catch return null;
                 defer gpa.free(layout_text);
-                list.print(gpa, "{s}{{\"layout\":{s}}}", .{ if (first) "" else ",", layout_text }) catch return null;
+                list.print(gpa, "{s}{{", .{if (first) "" else ","}) catch return null;
+                if (t.object.get("name")) |nv| if (nv == .string and textOk(nv.string)) {
+                    list.print(gpa, "\"name\":\"{s}\",", .{nv.string}) catch return null;
+                };
+                list.print(gpa, "\"layout\":{s}}}", .{layout_text}) catch return null;
                 first = false;
             }
             list.appendSlice(gpa, "]}") catch return null;
@@ -4000,7 +4104,7 @@ const Server = struct {
             if (p != .object) return false;
             const host = p.object.get("host") orelse return false;
             const session = p.object.get("session") orelse return false;
-            return host == .string and session == .string and validName(host.string) and validName(session.string);
+            return host == .string and session == .string and hostOk(host.string) and validName(session.string);
         }
         const c = v.object.get("children") orelse return false;
         if (c != .array or c.array.items.len != 2) return false;
@@ -4182,6 +4286,7 @@ const Server = struct {
                 continue;
             };
             tab.focus = firstLeaf(root);
+            tab.nameFrom(tv);
             if (i < focused.items.len) if (focused.items[i]) |was| {
                 // (it may be one of those left in the pool: only compare)
                 var here: std.ArrayList(*Pane) = .empty;
@@ -4429,6 +4534,11 @@ const Server = struct {
         out.print("shared\t{s}\n", .{if (server.ws.shared) "yes" else "no"});
         out.print("workspace\t{s}\n", .{server.ws.name});
         out.print("sessions\t{s}\n", .{cfg.session_list});
+        {
+            var arena = std.heap.ArenaAllocator.init(gpa);
+            defer arena.deinit();
+            for (server.machines(arena.allocator())) |h| out.print("machine\t{s}\n", .{h});
+        }
         if (server.update_state != .none) out.print("update\t{s}\t{s}\n", .{ @tagName(server.update_state), server.update_version[0..server.update_version_len] });
         server.orderFill();
         for (bindings.items) |b| {
@@ -4606,6 +4716,7 @@ const Server = struct {
                 if (f == .integer and f.integer >= 0 and f.integer < panes.items.len) focus = @intCast(f.integer);
             }
             tab.focus = panes.items[focus];
+            tab.nameFrom(tv);
             window.tabs.append(gpa, tab) catch return;
             server.spawnPending(tab.root);
         }
@@ -4628,7 +4739,7 @@ const Server = struct {
             const host = pv.object.get("host") orelse return error.BadLayout;
             const session = pv.object.get("session") orelse return error.BadLayout;
             if (host != .string or session != .string) return error.BadLayout;
-            if (!validName(host.string) or !validName(session.string)) return error.BadLayout;
+            if (!hostOk(host.string) or !validName(session.string)) return error.BadLayout;
             if (pool) |list| for (list.items, 0..) |old, i| {
                 if (!std.mem.eql(u8, old.host, host.string) or !std.mem.eql(u8, old.session, session.string)) continue;
                 _ = list.swapRemove(i);
@@ -4672,7 +4783,9 @@ const Server = struct {
             defer panes.deinit(gpa);
             collect(root, &panes);
             const focus = if (tab.focus) |f| std.mem.indexOfScalar(*Pane, panes.items, f) orelse 0 else 0;
-            out.print("{s}\n   {{\"focus\": {d}, \"layout\": ", .{ if (first) "" else ",", focus });
+            out.print("{s}\n   {{\"focus\": {d}, ", .{ if (first) "" else ",", focus });
+            if (tab.name_len > 0) out.print("\"name\": \"{s}\", ", .{tab.name()});
+            out.print("\"layout\": ", .{});
             first = false;
             saveNode(root, out);
             out.print("}}", .{});
@@ -4688,8 +4801,8 @@ const Server = struct {
         out.* = .{};
 
         out.print("{{\n \"version\": 3,\n", .{});
-        if (!server.ws.has_uuid and server.ws.name.len > 0) {
-            out.print(" \"workspace\": {{\"name\": \"{s}\"}},\n", .{server.ws.name});
+        if (!server.ws.has_uuid and (server.ws.name.len > 0 or server.ws.hosts.len > 2)) {
+            out.print(" \"workspace\": {{\"name\": \"{s}\", \"hosts\": {s}}},\n", .{ server.ws.name, if (server.ws.hosts.len > 0) server.ws.hosts else "[]" });
         }
         if (server.ws.has_uuid) {
             out.print(" \"workspace\": {{\"uuid\": \"{s}\", \"shared\": {}, \"name\": \"{s}\", \"revision\": {d}, \"updated_at\": {d}, \"hosts\": {s}, \"order\": [", .{
@@ -5146,7 +5259,7 @@ const Server = struct {
             var it = std.mem.tokenizeAny(u8, line[5..], " \t");
             const host = it.next() orelse return out.print("error: goto HOST SESSION\n", .{});
             const session = it.next() orelse return out.print("error: goto HOST SESSION\n", .{});
-            if (!validName(host) or !validName(session)) return out.print("error: bad name\n", .{});
+            if (!hostOk(host) or !validName(session)) return out.print("error: bad name\n", .{});
             return out.print("{s}\n", .{if (server.goTo(host, session)) "ok" else "error: failed"});
         }
         if (std.mem.startsWith(u8, line, "open ")) {
@@ -5154,11 +5267,34 @@ const Server = struct {
             var it = std.mem.tokenizeAny(u8, line[5..], " \t");
             const host = it.next() orelse return out.print("error: open HOST [SESSION]\n", .{});
             const session = it.next();
-            if (!validName(host) or (session != null and !validName(session.?))) return out.print("error: bad name\n", .{});
+            if (!hostOk(host) or (session != null and !validName(session.?))) return out.print("error: bad name\n", .{});
             const window = server.current orelse return;
             server.newTab(window, host, session) catch return out.print("error: failed\n", .{});
             server.arrange(window);
             return out.print("ok\n", .{});
+        }
+        if (std.mem.startsWith(u8, line, "connect ")) {
+            // A new session on a machine named here, which joins the
+            // workspace's machines.
+            const host = std.mem.trim(u8, line[8..], " \t");
+            if (!hostOk(host)) return out.print("error: a name ssh knows, or user@host\n", .{});
+            const window = server.current orelse return;
+            server.newTab(window, host, null) catch return out.print("error: failed\n", .{});
+            server.arrange(window);
+            if (!isLocalHost(host)) server.machineSet(host, true);
+            return out.print("ok\n", .{});
+        }
+        if (std.mem.startsWith(u8, line, "forget-machine ")) {
+            const host = std.mem.trim(u8, line[15..], " \t");
+            if (!server.machineHas(host)) return out.print("error: not among the workspace's machines\n", .{});
+            server.machineSet(host, false);
+            return out.print("ok\n", .{});
+        }
+        if (std.mem.eql(u8, line, "machines")) {
+            var arena = std.heap.ArenaAllocator.init(gpa);
+            defer arena.deinit();
+            for (server.machines(arena.allocator())) |h| out.print("{s}\n", .{h});
+            return;
         }
         if (std.mem.eql(u8, line, "share")) return out.print("{s}\n", .{server.shareOn()});
         if (std.mem.eql(u8, line, "unshare")) {
@@ -5320,12 +5456,20 @@ const Server = struct {
         if (std.mem.startsWith(u8, line, "rename-window ")) {
             const new = std.mem.trim(u8, line[14..], " ");
             const window = server.current orelse return;
-            if (new.len == 0 or new.len > 64) return out.print("error: 1 to 64 bytes\n", .{});
-            for (new) |ch| {
-                if (ch < 0x20 or ch == '"' or ch == '\\' or ch == 0x7f) return out.print("error: bad character\n", .{});
-            }
-            if (!std.unicode.utf8ValidateSlice(new)) return out.print("error: not UTF-8\n", .{});
+            if (!textOk(new)) return out.print("error: 1 to 64 bytes of UTF-8, without quotes, backslashes and control characters\n", .{});
             window.setName(new);
+            server.drawBar(window);
+            server.saveNow();
+            server.syncSoon();
+            return out.print("ok\n", .{});
+        }
+        if (std.mem.eql(u8, line, "rename-tab") or std.mem.startsWith(u8, line, "rename-tab ")) {
+            // (no name: the tab is called after its terminal again)
+            const new = std.mem.trim(u8, line[10..], " ");
+            const window = server.current orelse return;
+            const tab = window.currentTab() orelse return out.print("error: no tab\n", .{});
+            if (new.len > 0 and !textOk(new)) return out.print("error: 1 to 64 bytes of UTF-8, without quotes, backslashes and control characters\n", .{});
+            tab.setName(new);
             server.drawBar(window);
             server.saveNow();
             server.syncSoon();
@@ -5354,7 +5498,7 @@ const Server = struct {
             out.print("{{\"width\":{d},\"height\":{d},\"current\":{d},\"tabs\":[", .{ window.width, window.height, window.cur });
             for (window.tabs.items, 0..) |tab, i| {
                 if (i > 0) out.print(",", .{});
-                out.print("{{\"zoom\":{},\"layout\":", .{tab.zoom});
+                out.print("{{\"zoom\":{},\"name\":\"{s}\",\"layout\":", .{ tab.zoom, tab.name() });
                 if (tab.root) |root| dumpNode(root, tab, out) else out.print("null", .{});
                 out.print("}}", .{});
             }
