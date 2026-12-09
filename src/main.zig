@@ -183,7 +183,7 @@ pub fn main(init: std.process.Init) anyerror!void {
             \\teleportty-wl --open UUID     open a shared workspace by its UUID
             \\teleportty-wl --open NAME     open a workspace of this machine (as --list names it)
             \\teleportty-wl --list          the workspaces on this machine and their windows
-            \\teleportty-wl msg COMMAND     tell the running teleportty-wl (see README)
+            \\teleportty-wl msg COMMAND     tell the running teleportty-wl (see docs/control.md)
             \\teleportty-wl --list-themes   the colour themes `[theme] name` can take
             \\teleportty-wl --version
             \\

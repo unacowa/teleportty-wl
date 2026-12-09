@@ -1,0 +1,44 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 760 324" width="760" height="324" role="img" aria-label="Workspaces are kept in step between machines through sharing" font-family="system-ui, -apple-system, 'Segoe UI', 'Noto Sans', 'Noto Sans CJK JP', sans-serif" font-size="13">
+  <defs><marker id="a" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="#8c959f"/></marker></defs>
+  <text x="24" y="34" font-size="15" font-weight="600" fill="#1f2328">Workspaces are kept in step between machines through sharing</text>
+  <text x="24" y="56" font-size="11.5" fill="#59636e">Work begun on one PC goes on, as it was left, on another</text>
+  <rect x="24" y="84" width="220" height="188" rx="8" fill="none" stroke="#8c959f" stroke-width="1.25"/>
+  <rect x="40" y="140" width="188" height="116" rx="6" fill="none" stroke="#8c959f"/>
+  <rect x="46" y="146" width="48" height="18" rx="4" fill="#eaeef2" stroke="#8c959f"/>
+  <rect x="98" y="146" width="48" height="18" rx="4" fill="none" stroke="#8c959f"/>
+  <rect x="150" y="146" width="48" height="18" rx="4" fill="none" stroke="#8c959f"/>
+  <line x1="40" x2="228" y1="170" y2="170" stroke="#8c959f"/>
+  <line x1="134" x2="134" y1="170" y2="256" stroke="#8c959f"/>
+  <line x1="52" x2="116" y1="186" y2="186" stroke="#d1d9e0" stroke-width="2" stroke-linecap="round"/>
+  <line x1="52" x2="100" y1="200" y2="200" stroke="#d1d9e0" stroke-width="2" stroke-linecap="round"/>
+  <line x1="52" x2="110" y1="214" y2="214" stroke="#d1d9e0" stroke-width="2" stroke-linecap="round"/>
+  <line x1="146" x2="214" y1="186" y2="186" stroke="#d1d9e0" stroke-width="2" stroke-linecap="round"/>
+  <line x1="146" x2="192" y1="200" y2="200" stroke="#d1d9e0" stroke-width="2" stroke-linecap="round"/>
+  <line x1="146" x2="204" y1="214" y2="214" stroke="#d1d9e0" stroke-width="2" stroke-linecap="round"/>
+  <text x="40" y="108" font-weight="600" fill="#1f2328">PC 1</text>
+  <text x="40" y="126" font-size="11.5" fill="#59636e">the set of workspaces</text>
+  <rect x="516" y="84" width="220" height="188" rx="8" fill="none" stroke="#8c959f" stroke-width="1.25"/>
+  <rect x="532" y="140" width="188" height="116" rx="6" fill="none" stroke="#8c959f"/>
+  <rect x="538" y="146" width="48" height="18" rx="4" fill="#eaeef2" stroke="#8c959f"/>
+  <rect x="590" y="146" width="48" height="18" rx="4" fill="none" stroke="#8c959f"/>
+  <rect x="642" y="146" width="48" height="18" rx="4" fill="none" stroke="#8c959f"/>
+  <line x1="532" x2="720" y1="170" y2="170" stroke="#8c959f"/>
+  <line x1="626" x2="626" y1="170" y2="256" stroke="#8c959f"/>
+  <line x1="544" x2="608" y1="186" y2="186" stroke="#d1d9e0" stroke-width="2" stroke-linecap="round"/>
+  <line x1="544" x2="592" y1="200" y2="200" stroke="#d1d9e0" stroke-width="2" stroke-linecap="round"/>
+  <line x1="544" x2="602" y1="214" y2="214" stroke="#d1d9e0" stroke-width="2" stroke-linecap="round"/>
+  <line x1="638" x2="706" y1="186" y2="186" stroke="#d1d9e0" stroke-width="2" stroke-linecap="round"/>
+  <line x1="638" x2="684" y1="200" y2="200" stroke="#d1d9e0" stroke-width="2" stroke-linecap="round"/>
+  <line x1="638" x2="696" y1="214" y2="214" stroke="#d1d9e0" stroke-width="2" stroke-linecap="round"/>
+  <text x="532" y="108" font-weight="600" fill="#1f2328">PC 2</text>
+  <text x="532" y="126" font-size="11.5" fill="#59636e">the set of workspaces</text>
+  <path d="M244 178H300" fill="none" stroke="#8c959f" stroke-width="1.25" marker-start="url(#a)" marker-end="url(#a)"/>
+  <path d="M460 178H516" fill="none" stroke="#8c959f" stroke-width="1.25" marker-start="url(#a)" marker-end="url(#a)"/>
+  <text x="272" y="168" text-anchor="middle" font-size="11.5" fill="#59636e">sync</text>
+  <text x="488" y="168" text-anchor="middle" font-size="11.5" fill="#59636e">sync</text>
+  <rect x="300" y="142" width="160" height="72" rx="8" fill="#0969da" fill-opacity="0.12" stroke="#0969da" stroke-width="2"/>
+  <text x="380" y="166" text-anchor="middle" font-size="15" font-weight="600" fill="#1f2328">Sharing</text>
+  <text x="380" y="184" text-anchor="middle" font-size="11.5" fill="#1f2328">end-to-end encrypted</text>
+  <text x="380" y="200" text-anchor="middle" font-size="11.5" fill="#1f2328">no account</text>
+  <text x="380" y="300" text-anchor="middle" font-size="11.5" fill="#59636e">The same windows, tabs and splits open on either PC</text>
+</svg>

@@ -1,6 +1,6 @@
 //! `teleportty-wl update check|apply`: looking for a newer release and
 //! putting it in place, as a child process of its own (the compositor only
-//! reads its one line of answer; see the rules of the boundaries in README).
+//! reads its one line of answer; see the rules of the boundaries in docs/design.md).
 //!
 //! A release carries `latest.json` (version, where the executable is, its
 //! SHA-256) and `latest.json.sig`, an Ed25519 signature of exactly those
