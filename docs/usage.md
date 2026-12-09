@@ -39,14 +39,15 @@ teleportty-wl --list          # the workspaces of this machine, and their window
 
 Click a tab to switch. The x at a tab's right, or a middle click on the tab,
 closes it (and ends its sessions). The + after the last tab makes a new tab.
-The three lines at the right open the palette.
+The magnifying glass at the right opens the palette; its key is written beside
+it where the tabs and the window's name leave room.
 
 A tab shows the name given by hand (`Rename this tab...`), else the title its
 program set, else the session's name.
 
 ## Palette
 
-Ctrl+Shift+P, or the three-line button at the right of the tab bar, opens it in
+Ctrl+Shift+P, or the magnifying glass at the right of the tab bar, opens it in
 the middle of the window. Typing narrows the list (letters need not be
 adjacent; words separated by spaces must all match), Up/Down or Tab / Ctrl+N /
 Ctrl+P chooses, Enter runs, Esc or a click outside closes. The mouse works too.

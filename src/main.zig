@@ -59,7 +59,7 @@ const btn_middle = 0x112;
 const btn_left = 0x110;
 const bar_height = 28;
 /// The button at the right end of the tab bar (opens the palette).
-const version = "0.1.11" ++ (if (@import("build_options").release) "" else "-dev");
+const version = "0.1.12" ++ (if (@import("build_options").release) "" else "-dev");
 const bar_button = 34;
 /// The "+" after the last tab, and the "x" at the right end of a tab.
 const bar_plus = 30;
@@ -1154,6 +1154,9 @@ const Window = struct {
     /// (both 0: not shown). A click there acts on it.
     note_x0: i32 = 0,
     note_x1: i32 = 0,
+    /// Where the palette's button begins in the bar (in pixels): at its key
+    /// when that is written beside it.
+    button_x0: i32 = 0,
     /// What the window is known by: the id never changes, the name is the
     /// user's to choose.
     id_buf: [64]u8 = undefined,
@@ -1303,6 +1306,8 @@ const Window = struct {
         server.scale = scale;
         if (server.font) |f| f.deinit();
         server.font = null;
+        if (server.key_font) |f| f.deinit();
+        server.key_font = null;
         server.cursor_mgr.load(scale) catch {};
         for (server.windows.items) |w| {
             w.commitMode();
@@ -1667,6 +1672,10 @@ const Server = struct {
     entered: bool = false,
     scale: f32 = 1,
     font: ?text.Font = null,
+    /// The font of the key caps in the bar.
+    key_font: ?text.Font = null,
+    /// The window whose palette button the pointer is on.
+    hover_button: ?*Window = null,
 
     prefix: []const u8 = "teleportty",
     foot_socket: [:0]const u8 = "",
@@ -2880,6 +2889,157 @@ const Server = struct {
         server.syncSoon();
     }
 
+    /// A box with round corners, W x H, in pixels from its corner.
+    const Round = struct {
+        w: f32,
+        h: f32,
+        radius: f32,
+        /// How far inside the outline.
+        inset: f32 = 0,
+
+        fn in(b: Round, x: f32, y: f32) bool {
+            const r = @max(0, b.radius - b.inset);
+            const qx = @abs(x - b.w / 2) - (b.w / 2 - b.inset - r);
+            const qy = @abs(y - b.h / 2) - (b.h / 2 - b.inset - r);
+            const ox = @max(qx, 0);
+            const oy = @max(qy, 0);
+            return @sqrt(ox * ox + oy * oy) + @min(@max(qx, qy), 0) <= r;
+        }
+
+        /// The box at X, Y in the colour FACE, its outline LINE thick in EDGE.
+        fn draw(canvas: *text.Canvas, x: i32, y: i32, w: i32, h: i32, radius: i32, line: i32, edge: Rgb, face: Rgb) void {
+            var b: Round = .{ .w = @floatFromInt(w), .h = @floatFromInt(h), .radius = @floatFromInt(radius) };
+            canvas.paint(x, y, w, h, edge, b, Round.in);
+            b.inset = @floatFromInt(line);
+            canvas.paint(x, y, w, h, face, b, Round.in);
+        }
+    };
+
+    /// The palette's button at the right end of WINDOW's bar: a magnifying
+    /// glass (the palette is searched by typing) and, in the same box, the
+    /// key that opens it, each key of it as a key cap, so that the key is
+    /// learnt. The keys are left out where the box would begin left of ROOM.
+    /// Returns where the box begins.
+    fn drawButton(server: *Server, window: *Window, canvas: *text.Canvas, bh: i32, room: i32) i32 {
+        const scale = server.scale;
+        const px = struct {
+            fn px(v: i32, s: f32) i32 {
+                return @intFromFloat(@round(@as(f32, @floatFromInt(v)) * s));
+            }
+        }.px;
+        const bw = px(window.width, scale);
+        const open = if (server.palette) |p| p.window == window else false;
+        const lit = open or server.hover_button == window;
+        const face = mix(look.bar, look.fg, if (open) 0.12 else if (lit) 0.08 else 0.04);
+        const edge = mix(look.bar, look.fg, if (lit) 0.2 else 0.13);
+        const ink = if (lit) look.fg else look.fg_dim;
+        const line = @max(1, px(1, scale));
+        const h = px(20, scale);
+        const y = @divTrunc(bh - h, 2);
+        const end = bw - px(7, scale);
+
+        // The glass goes by the bar's letters, as the marks of the tabs do.
+        var d = px(12, scale);
+        var top = @divTrunc(bh - d, 2);
+        if (server.font) |font| {
+            const m = markSize(font);
+            d = m.d;
+            top = font.baseline(0, bh) - m.cap - @divTrunc(m.d - m.cap, 2);
+        }
+
+        // The key, its parts apart ("Ctrl", "⇧", "P").
+        const max_caps = 5;
+        var caps: [max_caps][]const u8 = undefined;
+        var widths: [max_caps]i32 = undefined;
+        var n: usize = 0;
+        var key_buf: [64]u8 = undefined;
+        const cap_pad = px(4, scale);
+        const cap_gap = px(3, scale);
+        var caps_w: i32 = 0;
+        if (server.loadKeyFont()) |kf| {
+            var key: []const u8 = "";
+            for (bindings.items) |b| {
+                if (b.action == .palette) {
+                    key = keyText(&key_buf, b);
+                    break;
+                }
+            }
+            var it = std.mem.splitScalar(u8, key, '+');
+            while (it.next()) |part| {
+                if (part.len == 0) continue;
+                if (n == max_caps) {
+                    n = 0;
+                    break;
+                }
+                caps[n] = if (std.mem.eql(u8, part, "Shift")) "⇧" else part;
+                widths[n] = @max(px(8, scale), kf.measure(caps[n], bw).width) + 2 * cap_pad;
+                caps_w += widths[n] + (if (n > 0) cap_gap else 0);
+                n += 1;
+            }
+            if (n == 0) caps_w = 0;
+        }
+
+        const lone = px(6, scale) + d + px(6, scale);
+        const full = px(8, scale) + d + px(6, scale) + caps_w + px(4, scale);
+        const keyed = n > 0 and end - full >= room;
+        const w = if (keyed) full else lone;
+        const x = end - w;
+        window.button_x0 = x;
+        Round.draw(canvas, x, y, w, h, px(5, scale), line, edge, face);
+        canvas.shape(x + (if (keyed) px(8, scale) else px(6, scale)), top, d, ink, shapes.glass);
+        if (keyed) {
+            const kf = server.key_font.?;
+            const ch = px(16, scale);
+            const cy = @divTrunc(bh - ch, 2);
+            var cx = x + px(8, scale) + d + px(6, scale);
+            for (caps[0..n], widths[0..n]) |cap, cw| {
+                Round.draw(canvas, cx, cy, cw, ch, px(3, scale), line, mix(look.bar, look.fg, if (lit) 0.35 else 0.2), mix(look.bar, look.fg, if (lit) 0.14 else 0.07));
+                const tw = kf.measure(cap, bw).width;
+                _ = canvas.text(kf, cap, cx + @divTrunc(cw - tw, 2), cy, ch, cx + cw, if (lit) look.fg else mix(look.fg_dim, look.fg, 0.35));
+                cx += cw + cap_gap;
+            }
+        }
+        return x;
+    }
+
+    /// The font of the key caps: the bar's, four fifths as large.
+    fn loadKeyFont(server: *Server) ?text.Font {
+        if (server.key_font) |f| return f;
+        var buf: [256]u8 = undefined;
+        var size: f32 = (cfg.ui_font_size orelse 13.0) * 0.75;
+        var family: []const u8 = cfg.ui_font_family orelse "sans";
+        if (std.c.getenv("TELEPORTTY_FONT")) |f| {
+            // "family:size=N": the same family, and its size if it is told.
+            const spec = std.mem.span(f);
+            const colon = std.mem.indexOfScalar(u8, spec, ':') orelse spec.len;
+            family = spec[0..colon];
+            if (std.mem.indexOf(u8, spec, "size=")) |at| {
+                var e = at + 5;
+                while (e < spec.len and (std.ascii.isDigit(spec[e]) or spec[e] == '.')) e += 1;
+                size = std.fmt.parseFloat(f32, spec[at + 5 .. e]) catch size;
+            }
+        }
+        const z = std.fmt.bufPrintSentinel(&buf, "{s}:size={d:.2}", .{ family, size * 0.8 }, 0) catch return null;
+        server.key_font = text.Font.load(z.ptr, @intFromFloat(@round(96 * server.scale))) catch null;
+        return server.key_font;
+    }
+
+    /// The pointer has moved: light the palette's button while it is on it.
+    fn buttonPointer(server: *Server) void {
+        var on: ?*Window = null;
+        if (server.windowAt(server.cursor.x, server.cursor.y)) |window| {
+            const x = server.cursor.x - @as(f64, @floatFromInt(window.x));
+            const y = server.cursor.y - @as(f64, @floatFromInt(window.y));
+            if (y >= 0 and y < bar_height and x * server.scale >= @as(f64, @floatFromInt(window.button_x0))) on = window;
+        }
+        if (on == server.hover_button) return;
+        const was = server.hover_button;
+        server.hover_button = on;
+        for (server.windows.items) |w| {
+            if (w == was or w == on) server.drawBar(w);
+        }
+    }
+
     fn loadFont(server: *Server) void {
         if (server.font != null) return;
         var font_buf: [256]u8 = undefined;
@@ -2955,10 +3115,14 @@ const Server = struct {
             const used = (if (n > 0) px(tabWidth(window.width, n), scale) * n else 0) + px(bar_plus, scale);
             const pad = px(12, scale);
             const m = font.measure(window.name(), bw);
-            var name_x = right;
-            if (m.bytes == window.name_len and used + pad + m.width + pad <= right) {
-                name_x = right - pad - m.width;
-                _ = canvas.text(font, window.name(), name_x, 0, bh, right, look.fg_dim);
+            const named = m.bytes == window.name_len and used + pad + m.width + pad <= right;
+            // The palette's button, with its key where the tabs and the
+            // window's name leave room for it.
+            const name_right = @min(right, server.drawButton(window, canvas, bh, used + pad + (if (named) m.width + pad else 0)));
+            var name_x = name_right;
+            if (named) {
+                name_x = name_right - pad - m.width;
+                _ = canvas.text(font, window.name(), name_x, 0, bh, name_right, look.fg_dim);
             }
             // A newer release: a click on the note acts on it (the palette
             // has the action too).
@@ -2983,18 +3147,7 @@ const Server = struct {
             canvas.fill(cx, cy + @divTrunc(len - t, 2), len, t, look.fg_dim);
             canvas.fill(cx + @divTrunc(len - t, 2), cy, t, len, look.fg_dim);
         }
-        {
-            // The palette's button: three lines, drawn (no font has to have them).
-            const bx = bw - px(bar_button, scale);
-            const open = if (server.palette) |p| p.window == window else false;
-            if (open) canvas.fill(bx, 0, bw - bx, bh, look.tab_active);
-            const lw = px(14, scale);
-            const lh = @max(1, @divTrunc(px(3, scale), 2));
-            const x0 = bx + @divTrunc(bw - bx - lw, 2);
-            const between = px(4, scale);
-            const y0 = @divTrunc(bh - (3 * lh + 2 * between), 2);
-            for (0..3) |k| canvas.fill(x0, y0 + @as(i32, @intCast(k)) * (lh + between), lw, lh, if (open) look.fg else look.fg_dim);
-        }
+        if (server.font == null) _ = server.drawButton(window, canvas, bh, bw);
 
         window.bar.setBuffer(&canvas.base);
         window.bar.setDestSize(window.width, bar_height);
@@ -3054,6 +3207,11 @@ const Server = struct {
         fn done(x: f32, y: f32) bool {
             if (!disc(x, y)) return false;
             return stroke(x, y, 0.26, 0.52, 0.43, 0.69) > 0.06 and stroke(x, y, 0.43, 0.69, 0.75, 0.33) > 0.06;
+        }
+        /// A magnifying glass.
+        fn glass(x: f32, y: f32) bool {
+            if (@abs(far(x, y, 0.42, 0.42) - 0.3) <= 0.05) return true;
+            return stroke(x, y, 0.66, 0.66, 0.92, 0.92) <= 0.06;
         }
         fn bell(x: f32, y: f32) bool {
             const dx = @abs(x - 0.5);
@@ -5964,6 +6122,7 @@ const Server = struct {
             }
             return;
         }
+        server.buttonPointer();
         if (server.calloutPointer()) {
             server.cursor.setXcursor(server.cursor_mgr, "default");
             server.seat.pointerClearFocus();
@@ -6024,7 +6183,7 @@ const Server = struct {
                 const x = server.cursor.x - @as(f64, @floatFromInt(window.x));
                 const y = server.cursor.y - @as(f64, @floatFromInt(window.y));
                 const n = window.tabs.items.len;
-                if (y >= 0 and y < bar_height and x >= @as(f64, @floatFromInt(window.width - bar_button))) {
+                if (y >= 0 and y < bar_height and x * server.scale >= @as(f64, @floatFromInt(window.button_x0))) {
                     server.run(.palette);
                     return;
                 }
