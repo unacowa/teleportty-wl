@@ -211,7 +211,7 @@ fn fmtZ(comptime f: []const u8, args: anytype) [*:0]const u8 {
 fn load() bool {
     const data = ask("palette-data") orelse return false;
 
-    const Pane = struct { host: []const u8, session: []const u8, title: []const u8, window: []const u8, tab: []const u8, waiting: bool, here: bool, window_id: []const u8, at: u64 };
+    const Pane = struct { host: []const u8, session: []const u8, title: []const u8, window: []const u8, tab: []const u8, waiting: bool, here: bool, window_id: []const u8, at: u64, msg: []const u8 };
     const Window = struct { open: bool, id: []const u8, name: []const u8, rest: []const u8, n: usize, at: u64 };
     var panes: std.ArrayList(Pane) = .empty;
     var windows: std.ArrayList(Window) = .empty;
@@ -220,7 +220,7 @@ fn load() bool {
 
     var it = std.mem.splitScalar(u8, data, '\n');
     while (it.next()) |line| {
-        var f: [10][]const u8 = @splat("");
+        var f: [11][]const u8 = @splat("");
         var fi = std.mem.splitScalar(u8, line, '\t');
         var n: usize = 0;
         while (fi.next()) |x| : (n += 1) {
@@ -253,7 +253,7 @@ fn load() bool {
         } else if (eq(u8, f[0], "key")) {
             if (f[1].len > 0 and f[2].len > 0 and !keys.contains(f[1])) keys.put(arena, f[1], f[2]) catch {};
         } else if (eq(u8, f[0], "pane")) {
-            panes.append(arena, .{ .host = f[1], .session = f[2], .title = f[3], .window = f[4], .tab = f[5], .waiting = f[6].len > 0, .here = f[7].len > 0, .window_id = f[8], .at = number(f[9]) }) catch {};
+            panes.append(arena, .{ .host = f[1], .session = f[2], .title = f[3], .window = f[4], .tab = f[5], .waiting = f[6].len > 0, .here = f[7].len > 0, .window_id = f[8], .at = number(f[9]), .msg = f[10] }) catch {};
         } else if (eq(u8, f[0], "window")) {
             const open = eq(u8, f[1], "open");
             if (open) n_open += 1;
@@ -396,7 +396,8 @@ fn load() bool {
         add(.{
             .kind = .pane,
             .title = p.session,
-            .detail = if (p.title.len > 0 and !std.mem.eql(u8, p.title, p.session)) fmt("{s} · {s}", .{ p.title, where }) else where,
+            // (what the program says it waits for comes first)
+            .detail = if (p.msg.len > 0) fmt("{s} · {s}", .{ p.msg, where }) else if (p.title.len > 0 and !std.mem.eql(u8, p.title, p.session)) fmt("{s} · {s}", .{ p.title, where }) else where,
             .alias = p.host,
             .hint = ago(p.at),
             .cmd = fmt("goto {s} {s}", .{ p.host, p.session }),

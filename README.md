@@ -307,13 +307,32 @@ printf '\033]7501;state=clear\033\\'
 - In a tab with several panes, each pane has a line above it (host and
   session, the word of the state, the program's text). A tab with one pane has
   none (the name is on the tab).
-- The tab's mark: yellow = blocked, red = error, accent colour = a done not yet
-  seen, hollow = working / reconnecting.
-- When a pane that is not being looked at becomes blocked / error / done,
-  `notify-send` tells once (at most once per 2 seconds per pane).
+- The tab's mark is drawn, not taken from a font: a yellow disc with a question
+  mark = blocked, a red disc with a cross = error, a green disc with a check =
+  a done not yet seen, a yellow bell = the bell, a grey ring = working /
+  reconnecting. The colours are the terminal's own (foot's bright yellow, red
+  and green).
+  It goes by the bar's letters: about a capital and a quarter high, its middle
+  at the middle of the capitals.
+- A mark that calls fades out and in three times when it comes (1.2 seconds
+  each, down to 30 %, never off). The mark of a blocked pane goes on fading
+  until it is answered or its tab is the one before you.
+  `[attention] blink = false` keeps every mark still.
+- When a pane that is not being looked at becomes blocked / error / done, it is
+  told once (at most once per 2 seconds per pane): in the window before you,
+  by a callout under its tab; in any other, by `notify-send`.
+- The callout says what the mark means, since when, the program's text (up to
+  three lines) and the session; for a tab with several panes, each pane that
+  has something to tell. One that came by itself stays 5 seconds and goes at
+  once when you go to its tab. Resting the pointer on a tab that has a mark
+  for 0.4 seconds shows it too, for as long as the pointer is on the tab or on
+  the callout. A click on it goes to that pane. It never takes a key: every
+  key goes to the terminal (and puts away a callout the pointer brought).
+  `[attention] callout = false`: it comes only for the pointer.
 - Ctrl+Shift+A (`next_attention`, `teleportty-wl msg next-attention`) goes to
   the next pane that calls: blocked, error, done not yet seen, bell, in that
   order, in any tab of any window. They are at the top of the palette too.
+  with the program's text.
 - It goes away when the program sends `clear` or another state, when the
   terminal is reset, and when the connection is lost. A new prompt (OSC 133;A)
   clears working and blocked; typing into the pane clears done and error.
@@ -343,6 +362,8 @@ read. A line that cannot be used is skipped, with the reason on standard error.
 | `[terminal] command` | what a new session runs first (also given to sessions on other machines) |
 | `[keys] "key" = "action"` | on top of the defaults; `"none"` removes. Actions: `new_tab` `close_tab` `next_tab` `previous_tab` `last_tab` `goto_tab N` `new_split right|down` `palette` `goto_split left|right|up|down` `toggle_split_zoom` `new_window` `close_window` `window_list` `rename_window` `delete_window` `move_tab` `move_tab new` `reconnect` `next_attention` `quit` |
 | `[attention] program_status = false` | do not read program status |
+| `[attention] blink = false` | the marks of the tabs do not fade in and out |
+| `[attention] callout = false` | no callout under a tab by itself (the pointer still shows it) |
 | `[share] relays = ["wss://…"]` | the relays for sharing (instead of the built-in list) |
 | `[session] attach = "zmx attach {name}"` | the command that attaches to a session ("The session tool" below) |
 | `[session] kill = "zmx kill {name}"` | the command that ends a session; `""` does nothing |

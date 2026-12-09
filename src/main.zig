@@ -59,7 +59,7 @@ const btn_middle = 0x112;
 const btn_left = 0x110;
 const bar_height = 28;
 /// The button at the right end of the tab bar (opens the palette).
-const version = "0.1.10" ++ (if (@import("build_options").release) "" else "-dev");
+const version = "0.1.11" ++ (if (@import("build_options").release) "" else "-dev");
 const bar_button = 34;
 /// The "+" after the last tab, and the "x" at the right end of a tab.
 const bar_plus = 30;
@@ -87,6 +87,11 @@ const Look = struct {
     bell: Rgb = Rgb.hex(0xe5c07b),
     /// A program that failed.
     failed: Rgb = Rgb.hex(0xe06c75),
+    /// A program that is done.
+    done: Rgb = Rgb.hex(0x98c379),
+    /// The box under a tab that tells what its program calls for, and its edge.
+    callout: Rgb = Rgb.hex(0x24262b),
+    callout_edge: Rgb = Rgb.hex(0x3f424a),
     /// Behind each terminal, for the moment it has not yet drawn at a new size.
     bg: Rgb = Rgb.hex(0x16171a),
     /// Laid over panes that are not the active one: fades them to the background.
@@ -116,6 +121,9 @@ fn applyTheme() void {
         .bg = bg,
         .bell = th.palette[11] orelse th.palette[3] orelse Rgb.hex(0xe5c07b),
         .failed = th.palette[9] orelse th.palette[1] orelse Rgb.hex(0xe06c75),
+        .done = th.palette[10] orelse th.palette[2] orelse Rgb.hex(0x98c379),
+        .callout = mix(bg, fg, 0.09),
+        .callout_edge = mix(bg, fg, 0.32),
         .accent = th.accent orelse th.palette[12] orelse th.palette[4] orelse Rgb.hex(0x6ea8fe),
         .dim = bg.floats(1.0 - cfg.inactive_opacity),
     };
@@ -801,6 +809,8 @@ const Status = struct {
     /// The connection to its machine is being made again.
     away: bool = false,
     told_at: i64 = 0,
+    /// When it came to be in this state (nowMs).
+    since: i64 = 0,
 
     fn text(st: *const Status) []const u8 {
         return st.msg[0..st.msg_len];
@@ -852,6 +862,8 @@ const Pane = struct {
     /// Its line of text above the terminal, in a tab with several panes.
     label_buf: *wlr.SceneBuffer,
     status: Status = .{},
+    /// When its bell rang (nowMs), for as long as `bell` holds.
+    bell_at: i64 = 0,
     /// What the relay knows it by (see tty.zig); never used twice.
     id: u32 = 0,
     spawned: bool = false,
@@ -1008,6 +1020,41 @@ fn keyText(buf: []u8, b: Binding) []const u8 {
     }) catch "";
 }
 
+/// What the panes of a tab call for, told in a box under the tab: by itself
+/// for a while when a pane begins to call, or for as long as the pointer
+/// rests on the tab. It never has the keyboard.
+const Callout = struct {
+    window: *Window,
+    tab: *Tab,
+    buf: *wlr.SceneBuffer,
+    /// The pointer brought it (else it came by itself).
+    hover: bool,
+    /// Its tab was the one before the user when it came.
+    was_before: bool,
+    shown_at: i64,
+    /// When it goes unless something holds it.
+    until: i64,
+    /// When it began to fade away (0: it is not going).
+    going_at: i64 = 0,
+    /// Where it is in its window, and which pane each part of it is about.
+    x: i32 = 0,
+    y: i32 = 0,
+    w: i32 = 0,
+    h: i32 = 0,
+    rows: [max_rows]struct { y0: i32, y1: i32, pane: u32 } = undefined,
+    n_rows: usize = 0,
+
+    const max_rows = 4;
+    /// How long one that came by itself stays, how long the pointer must
+    /// rest on a tab, how long a pointer that does not move holds one, and
+    /// how long it takes to come and to go.
+    const stay_ms = 5000;
+    const rest_ms = 400;
+    const hold_ms = 15000;
+    const in_ms = 150;
+    const out_ms = 200;
+};
+
 /// The list of closed windows, drawn over the window it was asked for in.
 const Chooser = struct {
     window: *Window,
@@ -1021,6 +1068,9 @@ const Tab = struct {
     root: ?*Node = null,
     focus: ?*Pane = null,
     zoom: bool = false,
+    /// The mark the bar shows for it, and when that one came.
+    mark: Server.Mark = .none,
+    mark_at: i64 = 0,
     /// How high the panes' label lines are here (0: there are none).
     label_h: i32 = 0,
     /// The name given by hand ("" for none: the tab is called after what
@@ -1089,6 +1139,9 @@ const Window = struct {
     tree: *wlr.SceneTree,
     bg: *wlr.SceneRect,
     bar: *wlr.SceneBuffer,
+    /// The marks of the tabs, one for each, over the bar: they fade by
+    /// themselves, without the bar being drawn again.
+    marks: std.ArrayList(*wlr.SceneBuffer) = .empty,
     tabs: std.ArrayList(*Tab) = .empty,
     cur: usize = 0,
     x: i32 = 0,
@@ -1560,6 +1613,16 @@ const Server = struct {
     /// The time of the newest such document known to be on the relays.
     viewed_at: u64 = 0,
     viewed_timer: ?*wl.EventSource = null,
+    blink_timer: ?*wl.EventSource = null,
+    blinking: bool = false,
+    callout: ?Callout = null,
+    callout_timer: ?*wl.EventSource = null,
+    /// The tab the pointer is on, since when, and whether a click or a key
+    /// has said that its callout is not wanted now.
+    hover_tab: ?*Tab = null,
+    hover_at: i64 = 0,
+    hover_quiet: bool = false,
+    pointer_at: i64 = 0,
     /// When that timer fires (unix time; 0: it is not set).
     viewed_due: u64 = 0,
     /// What the helper last said about a publish: accepted by N of M relays.
@@ -1685,6 +1748,8 @@ const Server = struct {
         server.sync_timer = try loop.addTimer(*Server, syncTimer, server);
         server.sync_restart = try loop.addTimer(*Server, syncRestart, server);
         server.viewed_timer = try loop.addTimer(*Server, viewedTimer, server);
+        server.blink_timer = try loop.addTimer(*Server, blinkTimer, server);
+        server.callout_timer = try loop.addTimer(*Server, calloutTimer, server);
         server.update_timer = try loop.addTimer(*Server, updateTimer, server);
         if (server.updatesOn()) server.update_timer.?.timerUpdate(5000) catch {};
         _ = try loop.addSignal(*Server, @intFromEnum(posix.SIG.TERM), onSignal, server);
@@ -1780,6 +1845,7 @@ const Server = struct {
             if (server.active == t) return;
             const window = pane.tab.window;
             pane.bell = true;
+            pane.bell_at = nowMs();
             server.drawBar(window);
             // The desktop is told too, unless the user is in this very window.
             if (server.host_focused and server.current == window) return;
@@ -2448,6 +2514,11 @@ const Server = struct {
             gpa.destroy(tab);
         }
         window.tabs.deinit(gpa);
+        window.marks.deinit(gpa);
+        // (its callout goes with its tree)
+        if (window.server.callout) |c| if (c.window == window) {
+            window.server.callout = null;
+        };
         window.tree.node.destroy();
         if (std.mem.indexOfScalar(*Window, server.windows.items, window)) |i| {
             _ = server.windows.orderedRemove(i);
@@ -2733,7 +2804,7 @@ const Server = struct {
             const colour = if (st.away) look.fg_dim else switch (st.state) {
                 .blocked, .paused => look.bell,
                 .failed => look.failed,
-                .done => look.accent,
+                .done => look.done,
                 else => look.fg_dim,
             };
             pen = canvas.text(font, word, pen, 0, h, w - pad, colour);
@@ -2868,23 +2939,12 @@ const Server = struct {
                 }
                 var start = x0 + pad;
                 const mark = tabMark(tab);
-                if (mark != .none) {
-                    // Filled: it waits for you. Hollow: it is at work.
-                    const d = px(7, scale);
-                    const y = @divTrunc(bh - d, 2);
-                    const colour = switch (mark) {
-                        .blocked, .bell => look.bell,
-                        .failed => look.failed,
-                        .done => look.accent,
-                        else => look.fg_dim,
-                    };
-                    canvas.fill(start, y, d, d, colour);
-                    if (mark == .working or mark == .away) {
-                        const t = @max(1, px(1, scale));
-                        canvas.fill(start + t, y + t, d - 2 * t, d - 2 * t, if (active) look.tab_active else look.bar);
-                    }
-                    start += d + px(7, scale);
+                if (mark != tab.mark) {
+                    tab.mark = mark;
+                    tab.mark_at = nowMs();
                 }
+                // (the mark itself is a node over the bar: drawMarks)
+                if (mark != .none) start += markSize(font).d + markSize(font).gap;
                 _ = canvas.text(font, name, start, 0, bh, max_x, if (active) look.fg else look.fg_dim);
             }
         }
@@ -2939,10 +2999,154 @@ const Server = struct {
         window.bar.setBuffer(&canvas.base);
         window.bar.setDestSize(window.width, bar_height);
         window.bar.node.setPosition(0, 0);
+        server.drawMarks(window);
+        server.calloutCheck(window);
         server.nameWindow(window);
     }
 
     const Mark = enum { none, away, working, bell, done, failed, blocked };
+
+    /// A mark goes by the letters beside it: as high as a capital and a
+    /// quarter (a disc looks smaller than a letter of its height), its middle
+    /// at the middle of the capitals. In pixels; D and the capitals' height
+    /// are both even or both odd, so the middle falls on a whole pixel.
+    fn markSize(font: text.Font) struct { d: i32, gap: i32, cap: i32 } {
+        const cap = font.capHeight();
+        const over: i32 = @intFromFloat(@round(@as(f32, @floatFromInt(cap)) * 0.125));
+        const d = cap + 2 * over;
+        return .{ .d = d, .gap = @max(2, @divTrunc(cap * 6 + 5, 10)), .cap = cap };
+    }
+
+    /// The shapes of the marks, over the unit square. A disc calls for the
+    /// user (what is cut out of it says why), a ring is at work.
+    const shapes = struct {
+        fn far(x: f32, y: f32, cx: f32, cy: f32) f32 {
+            return @sqrt((x - cx) * (x - cx) + (y - cy) * (y - cy));
+        }
+        /// How far X, Y is from the stroke between two points.
+        fn stroke(x: f32, y: f32, ax: f32, ay: f32, bx: f32, by: f32) f32 {
+            const dx = bx - ax;
+            const dy = by - ay;
+            const t = std.math.clamp(((x - ax) * dx + (y - ay) * dy) / (dx * dx + dy * dy), 0, 1);
+            return far(x, y, ax + t * dx, ay + t * dy);
+        }
+        fn disc(x: f32, y: f32) bool {
+            return far(x, y, 0.5, 0.5) <= 0.5;
+        }
+        fn ring(x: f32, y: f32) bool {
+            const r = far(x, y, 0.5, 0.5);
+            return r <= 0.44 and r >= 0.31;
+        }
+        /// A question mark.
+        fn blocked(x: f32, y: f32) bool {
+            if (!disc(x, y)) return false;
+            const hook = @abs(far(x, y, 0.5, 0.37) - 0.14) <= 0.055 and !(x < 0.5 and y > 0.37);
+            const stem = @abs(x - 0.5) <= 0.055 and y >= 0.47 and y <= 0.63;
+            const dot = far(x, y, 0.5, 0.78) <= 0.07;
+            return !(hook or stem or dot);
+        }
+        /// A cross.
+        fn failed(x: f32, y: f32) bool {
+            if (!disc(x, y)) return false;
+            return stroke(x, y, 0.31, 0.31, 0.69, 0.69) > 0.06 and stroke(x, y, 0.69, 0.31, 0.31, 0.69) > 0.06;
+        }
+        /// A check.
+        fn done(x: f32, y: f32) bool {
+            if (!disc(x, y)) return false;
+            return stroke(x, y, 0.26, 0.52, 0.43, 0.69) > 0.06 and stroke(x, y, 0.43, 0.69, 0.75, 0.33) > 0.06;
+        }
+        fn bell(x: f32, y: f32) bool {
+            const dx = @abs(x - 0.5);
+            if (far(x, y, 0.5, 0.1) <= 0.07) return true; // where it hangs
+            if (y <= 0.4) return far(x, y, 0.5, 0.4) <= 0.28;
+            if (y <= 0.7) return dx <= 0.28 + (y - 0.4) * 0.3;
+            if (y <= 0.79) return dx <= 0.46;
+            return far(x, y, 0.5, 0.86) <= 0.1; // the clapper
+        }
+    };
+
+    /// The marks of WINDOW's tabs, where the bar has left room for them.
+    fn drawMarks(server: *Server, window: *Window) void {
+        const n = window.tabs.items.len;
+        while (window.marks.items.len > n) {
+            if (window.marks.pop()) |node| node.node.destroy();
+        }
+        while (window.marks.items.len < n) {
+            const node = window.tree.createSceneBuffer(null) catch return;
+            window.marks.append(gpa, node) catch return node.node.destroy();
+        }
+        const font = server.font orelse {
+            for (window.marks.items) |node| node.node.setEnabled(false);
+            return;
+        };
+        // Each is a strip as high as the bar, so that its pixels fall where
+        // the bar's own do.
+        const m = markSize(font);
+        const bh: i32 = @intFromFloat(@round(@as(f32, bar_height) * server.scale));
+        const strip: i32 = @intFromFloat(@ceil(@as(f32, @floatFromInt(m.d)) / server.scale));
+        const strip_px: i32 = @max(m.d, @as(i32, @intFromFloat(@round(@as(f32, @floatFromInt(strip)) * server.scale))));
+        const top = font.baseline(0, bh) - m.cap - @divTrunc(m.d - m.cap, 2);
+        const tab_w = tabWidth(window.width, @intCast(@max(n, 1)));
+        for (window.tabs.items, window.marks.items, 0..) |tab, node, i| {
+            node.node.setEnabled(tab.mark != .none and tab.focus != null);
+            if (tab.mark == .none) continue;
+            const canvas = text.Canvas.create(strip_px, bh) catch continue;
+            defer canvas.drop();
+            canvas.shape(0, top, m.d, markColour(tab.mark), markShape(tab.mark));
+            node.setBuffer(&canvas.base);
+            node.setDestSize(strip, bar_height);
+            node.node.setPosition(tab_w * @as(i32, @intCast(i)) + 12, 0);
+            node.node.placeAbove(&window.bar.node);
+        }
+        server.blink();
+    }
+
+    /// How long one fading out and in of a mark takes, how many of them a
+    /// mark that calls makes when it comes, and how far it fades.
+    const blink_ms = 1200;
+    const blink_times = 3;
+    const blink_low = 0.3;
+
+    /// Every mark as clear as it is at this moment; comes again for as long
+    /// as one of them fades.
+    fn blink(server: *Server) void {
+        const now = nowMs();
+        var more = false;
+        for (server.windows.items) |window| {
+            for (window.tabs.items, 0..) |tab, i| {
+                if (i >= window.marks.items.len) break;
+                var k: f32 = 1;
+                const fades = cfg.blink and switch (tab.mark) {
+                    .none, .away, .working => false,
+                    // (for as long as it is not answered, unless the tab is before the user)
+                    .blocked => now - tab.mark_at < blink_times * blink_ms or !(server.host_focused and server.current == window and window.cur == i),
+                    else => now - tab.mark_at < blink_times * blink_ms,
+                };
+                if (fades) {
+                    const phase = @as(f32, @floatFromInt(@mod(now - tab.mark_at, blink_ms))) / blink_ms;
+                    k = blink_low + (1 - blink_low) * (0.5 + 0.5 * @cos(2 * std.math.pi * phase));
+                    more = true;
+                }
+                window.marks.items[i].setOpacity(k);
+            }
+        }
+        if (more != server.blinking) {
+            server.blinking = more;
+            if (server.blink_timer) |timer| timer.timerUpdate(if (more) 66 else 0) catch {};
+        }
+    }
+
+    fn blinkTimer(server: *Server) c_int {
+        server.blinking = false;
+        server.blink();
+        if (server.blinking) if (server.blink_timer) |timer| timer.timerUpdate(66) catch {};
+        return 0;
+    }
+
+    fn paneMark(p: *const Pane) Mark {
+        const st = &p.status;
+        return if (st.state == .blocked) .blocked else if (st.state == .failed) .failed else if (st.state == .done and st.unseen) .done else if (p.bell) .bell else if (st.state == .working) .working else if (st.away) .away else .none;
+    }
 
     /// The most urgent thing among the tab's panes.
     fn tabMark(tab: *Tab) Mark {
@@ -2952,11 +3156,29 @@ const Server = struct {
         collect(root, &panes);
         var mark: Mark = .none;
         for (panes.items) |p| {
-            const st = &p.status;
-            const m: Mark = if (st.state == .blocked) .blocked else if (st.state == .failed) .failed else if (st.state == .done and st.unseen) .done else if (p.bell) .bell else if (st.state == .working) .working else if (st.away) .away else .none;
+            const m = paneMark(p);
             if (@intFromEnum(m) > @intFromEnum(mark)) mark = m;
         }
         return mark;
+    }
+
+    fn markColour(mark: Mark) Rgb {
+        return switch (mark) {
+            .blocked, .bell => look.bell,
+            .failed => look.failed,
+            .done => look.done,
+            else => look.fg_dim,
+        };
+    }
+
+    fn markShape(mark: Mark) *const fn (f32, f32) bool {
+        return switch (mark) {
+            .blocked => shapes.blocked,
+            .failed => shapes.failed,
+            .done => shapes.done,
+            .bell => shapes.bell,
+            else => shapes.ring,
+        };
     }
 
     fn findPane(server: *Server, id: u32) ?*Pane {
@@ -3036,24 +3258,436 @@ const Server = struct {
         const calls = st.state == .blocked or st.state == .failed or st.state == .done;
         if (!calls) st.unseen = false else if (into) st.unseen = !server.lookedAt(pane);
         st.told_at = old.told_at;
+        st.since = if (into or st.away != old.away or old.since == 0) nowMs() else old.since;
+        var tell = false;
         if (calls and into and st.unseen and nowMs() - old.told_at > 2000) {
             st.told_at = nowMs();
-            var word_buf: [32]u8 = undefined;
-            var name_buf: [160]u8 = undefined;
-            var title_buf: [240]u8 = undefined;
-            const title = std.fmt.bufPrint(&title_buf, "{s}: {s}", .{ pane.label(&name_buf), st.word(&word_buf) }) catch "teleportty";
-            // (the text is the program's: it is given as text, never as options)
-            spawn(&.{ "notify-send", "-a", "teleportty-wl", "--", title, st.text() });
+            tell = true;
+            // The window before the user tells it itself, under the tab;
+            // any other is told of by the desktop.
             const window = pane.tab.window;
-            if (!(server.host_focused and server.current == window)) if (server.host_scale) |hs| {
-                if (window.wlr_output.isWl()) hostscale.attention(hs, window.wlr_output.wlGetSurface());
-            };
+            if (!(server.host_focused and server.current == window)) {
+                var word_buf: [32]u8 = undefined;
+                var name_buf: [160]u8 = undefined;
+                var title_buf: [240]u8 = undefined;
+                const title = std.fmt.bufPrint(&title_buf, "{s}: {s}", .{ pane.label(&name_buf), st.word(&word_buf) }) catch "teleportty";
+                // (the text is the program's: it is given as text, never as options)
+                spawn(&.{ "notify-send", "-a", "teleportty-wl", "--", title, st.text() });
+                if (server.host_scale) |hs| {
+                    if (window.wlr_output.isWl()) hostscale.attention(hs, window.wlr_output.wlGetSurface());
+                }
+            }
         }
         pane.status = st;
         // The next thing typed there ends "done" and "error".
         if (st.state == .done or st.state == .failed) tty.wantInput(pane.id);
         server.drawLabel(pane);
         server.drawBar(pane.tab.window);
+        if (tell and cfg.callout) {
+            server.calloutShow(pane.tab, false);
+            server.calloutTick();
+        }
+    }
+
+    // ------------------------------------------------------------ callout
+
+    /// The callout, if what it is about is still there.
+    fn calloutAlive(server: *Server) ?*Callout {
+        const c = &(server.callout orelse return null);
+        for (server.windows.items) |w| {
+            if (w != c.window) continue;
+            for (w.tabs.items) |t| if (t == c.tab) return c;
+        }
+        server.calloutDrop();
+        return null;
+    }
+
+    /// Away with it, at once.
+    fn calloutDrop(server: *Server) void {
+        const c = server.callout orelse return;
+        server.callout = null;
+        c.buf.node.destroy();
+    }
+
+    /// TAB is the one the user has before them.
+    fn inFront(server: *Server, tab: *Tab) bool {
+        return server.host_focused and server.current == tab.window and tab.window.currentTab() == tab;
+    }
+
+    /// Tell under TAB what its panes call for (calloutTick is to follow).
+    fn calloutShow(server: *Server, tab: *Tab, hover: bool) void {
+        if (server.palette != null or server.chooser != null or tab.window.listing) return;
+        const now = nowMs();
+        const stay: i64 = if (hover) Callout.hold_ms else Callout.stay_ms;
+        if (server.calloutAlive()) |c| {
+            if (c.tab == tab) {
+                if (c.going_at != 0) {
+                    c.going_at = 0;
+                    c.shown_at = now - Callout.in_ms;
+                    c.hover = hover;
+                }
+                if (hover == c.hover) c.until = now + stay;
+                return server.calloutDraw();
+            }
+            server.calloutDrop();
+        }
+        const buf = tab.window.tree.createSceneBuffer(null) catch return;
+        buf.setOpacity(0);
+        server.callout = .{
+            .window = tab.window,
+            .tab = tab,
+            .buf = buf,
+            .hover = hover,
+            .was_before = server.inFront(tab),
+            .shown_at = now,
+            .until = now + stay,
+        };
+        server.calloutDraw();
+    }
+
+    /// WINDOW's bar was drawn again: what the callout tells may have changed,
+    /// or the user may have gone to see for themselves.
+    fn calloutCheck(server: *Server, window: *Window) void {
+        const c = server.calloutAlive() orelse return;
+        if (c.window != window) return;
+        const here = server.inFront(c.tab);
+        if (!c.hover and here and !c.was_before) return server.calloutDrop();
+        if (!here) c.was_before = false;
+        server.calloutDraw();
+    }
+
+    /// The pointer is on the callout.
+    fn calloutUnder(server: *Server) ?*Callout {
+        const c = server.calloutAlive() orelse return null;
+        if (c.going_at != 0) return null;
+        const x = server.cursor.x - @as(f64, @floatFromInt(c.window.x + c.x));
+        const y = server.cursor.y - @as(f64, @floatFromInt(c.window.y + c.y));
+        if (x < 0 or y < 0 or x >= @as(f64, @floatFromInt(c.w)) or y >= @as(f64, @floatFromInt(c.h))) return null;
+        if (server.windowAt(server.cursor.x, server.cursor.y) != c.window) return null;
+        return c;
+    }
+
+    /// The pointer has moved. True: it is on the callout, which keeps what
+    /// is under it from hearing of it.
+    fn calloutPointer(server: *Server) bool {
+        const now = nowMs();
+        server.pointer_at = now;
+        if (server.calloutUnder()) |c| {
+            if (c.hover) c.until = now + Callout.hold_ms;
+            return true;
+        }
+        var on: ?*Tab = null;
+        if (server.windowAt(server.cursor.x, server.cursor.y)) |window| {
+            const x = server.cursor.x - @as(f64, @floatFromInt(window.x));
+            const y = server.cursor.y - @as(f64, @floatFromInt(window.y));
+            const n = window.tabs.items.len;
+            if (!window.listing and n > 0 and x >= 0 and y >= 0 and y < bar_height) {
+                const i: usize = @intFromFloat(x / @as(f64, @floatFromInt(tabWidth(window.width, @intCast(n)))));
+                if (i < n) on = window.tabs.items[i];
+            }
+        }
+        if (on != server.hover_tab) {
+            server.hover_tab = on;
+            server.hover_at = now;
+            server.hover_quiet = false;
+        }
+        if (server.calloutAlive()) |c| {
+            if (c.hover and c.going_at == 0) {
+                if (on == c.tab) c.until = now + Callout.hold_ms else c.going_at = now;
+            }
+        }
+        if (server.hover_tab != null or server.callout != null) server.calloutTick();
+        return false;
+    }
+
+    /// A click on a tab, or a key: a callout the pointer brought goes, and
+    /// does not come again until the pointer has been elsewhere.
+    fn calloutQuiet(server: *Server) void {
+        if (server.hover_tab != null) server.hover_quiet = true;
+        const c = server.calloutAlive() orelse return;
+        if (!c.hover or c.going_at != 0) return;
+        c.going_at = nowMs();
+        server.calloutTick();
+    }
+
+    /// A press on the callout: to the pane that part of it is about.
+    fn calloutClick(server: *Server, c: *Callout) void {
+        const y: i32 = @intFromFloat(server.cursor.y - @as(f64, @floatFromInt(c.window.y + c.y)));
+        var id: u32 = if (c.n_rows > 0) c.rows[0].pane else 0;
+        for (c.rows[0..c.n_rows]) |row| {
+            if (y >= row.y0 and y < row.y1) id = row.pane;
+        }
+        server.calloutDrop();
+        server.hover_quiet = true;
+        const pane = server.findPane(id) orelse return;
+        _ = server.goTo(pane.host, pane.session);
+        server.syncFocus();
+    }
+
+    fn calloutTimer(server: *Server) c_int {
+        server.calloutTick();
+        return 0;
+    }
+
+    /// The callout as it is to be at this moment (coming, there, going,
+    /// gone), and the timer set for when that changes next.
+    fn calloutTick(server: *Server) void {
+        const now = nowMs();
+        var next: i64 = 0;
+        const sooner = struct {
+            fn f(a: i64, b: i64) i64 {
+                return if (a == 0) @max(1, b) else @min(a, @max(1, b));
+            }
+        }.f;
+        // The pointer resting on a tab that has something to tell.
+        if (server.hover_tab) |tab| if (!server.hover_quiet and server.palette == null) {
+            const exists = for (server.windows.items) |w| {
+                if (std.mem.indexOfScalar(*Tab, w.tabs.items, tab) != null) break true;
+            } else false;
+            const shown = if (server.calloutAlive()) |c| c.tab == tab and c.going_at == 0 else false;
+            if (!exists) {
+                server.hover_tab = null;
+            } else if (!shown and tabMark(tab) != .none) {
+                if (now - server.hover_at >= Callout.rest_ms) server.calloutShow(tab, true) else next = sooner(next, Callout.rest_ms - (now - server.hover_at));
+            }
+        };
+        if (server.calloutAlive()) |c| {
+            if (c.going_at == 0 and now >= c.until) {
+                // (one that came by itself stays under a pointer that still moves)
+                const held = !c.hover and now - server.pointer_at < Callout.hold_ms and (server.calloutUnder() != null or server.hover_tab == c.tab);
+                if (held) c.until = now + 1000 else c.going_at = now;
+            }
+            if (c.going_at != 0) {
+                const k = 1 - @as(f32, @floatFromInt(now - c.going_at)) / Callout.out_ms;
+                if (k <= 0) {
+                    server.calloutDrop();
+                } else {
+                    c.buf.setOpacity(k);
+                    next = sooner(next, 33);
+                }
+            } else {
+                const k = @min(1, @as(f32, @floatFromInt(now - c.shown_at)) / Callout.in_ms);
+                c.buf.setOpacity(k);
+                next = sooner(next, if (k < 1) 33 else c.until - now);
+            }
+        }
+        if (server.callout_timer) |timer| timer.timerUpdate(@intCast(next)) catch {};
+    }
+
+    /// TEXT in at most three lines of LIMIT pixels, broken at spaces where
+    /// there are any. CUT: there was more than they hold.
+    fn wrap(font: text.Font, str: []const u8, limit: i32, out: *[3][]const u8) struct { n: usize, cut: bool } {
+        var rest = str;
+        var n: usize = 0;
+        while (rest.len > 0 and n < out.len) {
+            const fit = font.measure(rest, limit);
+            if (fit.bytes == rest.len) {
+                out[n] = rest;
+                return .{ .n = n + 1, .cut = false };
+            }
+            if (n == out.len - 1) {
+                out[n] = rest[0..font.measure(rest, limit - font.measure("…", limit).width).bytes];
+                return .{ .n = n + 1, .cut = true };
+            }
+            var end = fit.bytes;
+            if (std.mem.lastIndexOfScalar(u8, rest[0..end], ' ')) |sp| {
+                if (sp > 0) end = sp;
+            }
+            if (end == 0) break;
+            out[n] = rest[0..end];
+            n += 1;
+            rest = rest[end..];
+            while (rest.len > 0 and rest[0] == ' ') rest = rest[1..];
+        }
+        return .{ .n = n, .cut = false };
+    }
+
+    /// The outline of the callout: a box with round corners under a caret.
+    const Bubble = struct {
+        w: f32,
+        h: f32,
+        /// How high the caret is, and where its tip is.
+        caret: f32,
+        tip: f32,
+        radius: f32,
+        /// How far inside the outline.
+        inset: f32 = 0,
+
+        fn in(b: Bubble, x: f32, y: f32) bool {
+            if (y <= b.caret + b.inset + 1 and @abs(x - b.tip) <= y - b.inset * 1.4142) return true;
+            const r = b.radius - b.inset;
+            const qx = @abs(x - b.w / 2) - (b.w / 2 - b.inset - r);
+            const qy = @abs(y - (b.caret + b.h) / 2) - ((b.h - b.caret) / 2 - b.inset - r);
+            const ox = @max(qx, 0);
+            const oy = @max(qy, 0);
+            return @sqrt(ox * ox + oy * oy) + @min(@max(qx, qy), 0) <= r;
+        }
+    };
+
+    /// Draw the callout for what its tab's panes call for now, and put it
+    /// under the tab. Nothing calls any more: it goes.
+    fn calloutDraw(server: *Server) void {
+        const c = server.calloutAlive() orelse return;
+        server.loadFont();
+        const font = server.font orelse return server.calloutDrop();
+        const window = c.window;
+        const tab = c.tab;
+
+        // The panes that have something to tell, the most urgent first.
+        var all: std.ArrayList(*Pane) = .empty;
+        defer all.deinit(gpa);
+        collect(tab.root, &all);
+        var panes: [Callout.max_rows]*Pane = undefined;
+        var n: usize = 0;
+        for (all.items) |p| {
+            const m = @intFromEnum(paneMark(p));
+            if (m == 0) continue;
+            var at = n;
+            while (at > 0 and @intFromEnum(paneMark(panes[at - 1])) < m) at -= 1;
+            if (at >= panes.len) continue;
+            if (n < panes.len) n += 1;
+            var k = n - 1;
+            while (k > at) : (k -= 1) panes[k] = panes[k - 1];
+            panes[at] = p;
+        }
+        if (n == 0) return server.calloutDrop();
+        const several = all.items.len > 1;
+
+        const scale = server.scale;
+        const px = struct {
+            fn f(v: i32, s: f32) i32 {
+                return @intFromFloat(@round(@as(f32, @floatFromInt(v)) * s));
+            }
+        }.f;
+        const m = markSize(font);
+        const lh = font.height();
+        const pad_x = px(12, scale);
+        const row_gap = px(3, scale);
+        const between = px(8, scale);
+        const line = @max(1, px(1, scale));
+        const caret = px(6, scale);
+        const wide = @max(120, @min(320, window.width - 8));
+        const w = px(wide, scale);
+        const inner = w - 2 * pad_x;
+
+        // What each part says, and how high that makes the whole.
+        const Part = struct { lines: [3][]const u8 = undefined, n: usize = 0, cut: bool = false };
+        var parts: [Callout.max_rows]Part = undefined;
+        var h = caret + px(9, scale);
+        for (panes[0..n], 0..) |p, i| {
+            parts[i] = .{};
+            const wr = wrap(font, p.status.text(), inner, &parts[i].lines);
+            const tells = switch (paneMark(p)) {
+                .blocked, .failed, .done, .working => true,
+                else => false,
+            };
+            if (tells) {
+                parts[i].n = wr.n;
+                parts[i].cut = wr.cut;
+            }
+            if (i > 0) h += 2 * between + line;
+            h += lh;
+            if (parts[i].n > 0) h += row_gap + @as(i32, @intCast(parts[i].n)) * lh;
+            if (!several) h += row_gap + lh;
+        }
+        h += px(10, scale);
+        const high: i32 = @intFromFloat(@ceil(@as(f32, @floatFromInt(h)) / scale));
+        const canvas = text.Canvas.create(w, @max(h, px(high, scale))) catch return;
+        defer canvas.drop();
+
+        // Where it goes: at the tab's left edge, but all of it in the window;
+        // the caret stays under the tab's mark.
+        const index: i32 = @intCast(std.mem.indexOfScalar(*Tab, window.tabs.items, tab) orelse 0);
+        const x0 = tabWidth(window.width, @intCast(window.tabs.items.len)) * index;
+        const bx = @max(4, @min(x0, window.width - 4 - wide));
+        const radius = px(8, scale);
+        const tip = std.math.clamp(px(x0 + 12 - bx, scale) + @divTrunc(m.d, 2), radius + caret + line, w - radius - caret - line);
+        var bubble: Bubble = .{
+            .w = @floatFromInt(w),
+            .h = @floatFromInt(h),
+            .caret = @floatFromInt(caret),
+            .tip = @as(f32, @floatFromInt(tip)) + 0.5,
+            .radius = @floatFromInt(radius),
+        };
+        canvas.paint(0, 0, w, h, look.callout_edge, bubble, Bubble.in);
+        bubble.inset = @floatFromInt(line);
+        canvas.paint(0, 0, w, h, look.callout, bubble, Bubble.in);
+
+        const now = nowMs();
+        var y = caret + px(9, scale);
+        c.n_rows = n;
+        for (panes[0..n], 0..) |p, i| {
+            const mark = paneMark(p);
+            if (i > 0) {
+                canvas.fill(pad_x, y + between, inner, line, look.callout_edge);
+                y += 2 * between + line;
+            }
+            const top = y;
+            // The mark and what it means; at the right, since when (or, among
+            // several panes, which one).
+            canvas.shape(pad_x, font.baseline(y, lh) - m.cap - @divTrunc(m.d - m.cap, 2), m.d, markColour(mark), markShape(mark));
+            var name_buf: [160]u8 = undefined;
+            var ago_buf: [32]u8 = undefined;
+            const since = if (mark == .bell) p.bell_at else p.status.since;
+            const secs = @divTrunc(now - since, 1000);
+            const right: []const u8 = if (several) p.label(&name_buf) else if (since == 0) "" else if (secs < 60) "just now" else if (secs < 3600)
+                (std.fmt.bufPrint(&ago_buf, "{d} min ago", .{@divTrunc(secs, 60)}) catch "")
+            else
+                (std.fmt.bufPrint(&ago_buf, "{d} h ago", .{@divTrunc(secs, 3600)}) catch "");
+            const rm = font.measure(right, @divTrunc(inner, 2));
+            const right_x = w - pad_x - rm.width;
+            _ = canvas.text(font, right[0..rm.bytes], right_x, y, lh, w - pad_x, look.fg_dim);
+            var title_buf: [32]u8 = undefined;
+            const title: []const u8 = switch (mark) {
+                .blocked => "Waiting for an answer",
+                .failed => "Failed",
+                .done => "Done",
+                .bell => "Bell",
+                .working => if (p.status.progress) |pr| (std.fmt.bufPrint(&title_buf, "Working {d}%", .{pr}) catch "Working") else "Working",
+                .away => "Reconnecting",
+                .none => "",
+            };
+            _ = canvas.text(font, title, pad_x + m.d + m.gap, y, lh, right_x - px(8, scale), markColour(mark));
+            y += lh;
+            // The program's own words.
+            if (parts[i].n > 0) y += row_gap;
+            for (parts[i].lines[0..parts[i].n], 0..) |l, li| {
+                const pen = canvas.text(font, l, pad_x, y, lh, w - pad_x, look.fg);
+                if (parts[i].cut and li == parts[i].n - 1) _ = canvas.text(font, "…", pen, y, lh, w - pad_x + px(2, scale), look.fg);
+                y += lh;
+            }
+            if (!several) {
+                // Which session it is, and the key that goes there.
+                y += row_gap;
+                var foot_buf: [240]u8 = undefined;
+                var key_buf: [64]u8 = undefined;
+                var key: []const u8 = "";
+                for (bindings.items) |b| {
+                    if (b.action == .next_attention) {
+                        key = keyText(&key_buf, b);
+                        break;
+                    }
+                }
+                const foot = if (key.len > 0 and mark != .working and mark != .away)
+                    (std.fmt.bufPrint(&foot_buf, "{s} · {s} goes there", .{ p.label(&name_buf), key }) catch p.session)
+                else
+                    p.label(&name_buf);
+                _ = canvas.text(font, foot, pad_x, y, lh, w - pad_x, look.fg_dim);
+                y += lh;
+            }
+            const y0: i32 = @intFromFloat(@as(f32, @floatFromInt(top - (if (i > 0) between else 0))) / scale);
+            const y1: i32 = @intFromFloat(@ceil(@as(f32, @floatFromInt(y + between)) / scale));
+            c.rows[i] = .{ .y0 = y0, .y1 = y1, .pane = p.id };
+        }
+
+        c.buf.setBuffer(&canvas.base);
+        c.buf.setDestSize(wide, high);
+        c.buf.node.setPosition(bx, bar_height);
+        c.buf.node.raiseToTop();
+        c.x = bx;
+        c.y = bar_height;
+        c.w = wide;
+        c.h = high;
     }
 
     /// One OSC 7501 report (`key=value:key=value`) laid over ST. False: it
@@ -4574,6 +5208,7 @@ const Server = struct {
     fn openPalette(server: *Server, window: *Window, start: ?[]const u8) void {
         if (server.palette != null or !server.foot_ready) return;
         server.closeChooser();
+        server.calloutDrop();
         const tree = window.tree.createSceneTree() catch return;
         const shade = tree.createSceneRect(0, 0, &.{ 0, 0, 0, 0.42 }) catch return tree.node.destroy();
         const frame = tree.createSceneRect(0, 0, &mix(look.divider, look.fg_dim, 0.35).floats(1)) catch return tree.node.destroy();
@@ -4843,10 +5478,11 @@ const Server = struct {
                             if (ch.* < 0x20 or ch.* == 0x7f) ch.* = ' ';
                         }
                     };
-                    out.print("pane\t{s}\t{s}\t{s}\t{s}\t{d}\t{s}\t{s}\t{s}\t{d}\n", .{
+                    out.print("pane\t{s}\t{s}\t{s}\t{s}\t{d}\t{s}\t{s}\t{s}\t{d}\t{s}\n", .{
                         pane.host,                         pane.session,                                                          title, w.name(), ti + 1,
                         if (pane.status.urgency() != 0) @tagName(pane.status.state) else if (pane.bell) "bell" else "", if (server.current == w and w.cur == ti and tab.focus == pane) "here" else "", w.id(),
                         server.viewedOf(pane.host, pane.session),
+                        if (pane.status.urgency() != 0) pane.status.text() else "",
                     });
                 }
             }
@@ -5328,6 +5964,11 @@ const Server = struct {
             }
             return;
         }
+        if (server.calloutPointer()) {
+            server.cursor.setXcursor(server.cursor_mgr, "default");
+            server.seat.pointerClearFocus();
+            return;
+        }
         if (server.dividerUnderCursor()) |d| {
             server.seat.pointerClearFocus();
             server.cursor.setXcursor(server.cursor_mgr, if (d.node.kind.split.dir == .right) "col-resize" else "row-resize");
@@ -5361,6 +6002,11 @@ const Server = struct {
             if (server.paletteAt(p) != null) {
                 _ = server.seat.pointerNotifyButton(event.time_msec, event.button, event.state);
             } else if (event.state == .pressed) server.closePalette();
+            return;
+        }
+        if (server.calloutUnder()) |c| {
+            // (neither the press nor its release is the terminal's)
+            if (event.state == .pressed and event.button == btn_left) server.calloutClick(c);
             return;
         }
         if (event.state == .pressed and event.button == btn_left) {
@@ -5397,6 +6043,7 @@ const Server = struct {
                     }
                     const i: usize = @intCast(@divTrunc(xi, tw));
                     if (i >= n) return;
+                    server.calloutQuiet();
                     // The "x", or the middle button anywhere on the tab: close it.
                     const on_x = tw >= tab_close_min and xi - tw * @as(i32, @intCast(i)) >= tw - tab_close;
                     if (event.button == btn_middle or (on_x and event.button == btn_left)) {
@@ -6065,6 +6712,8 @@ const Keyboard = struct {
         const wlr_keyboard = keyboard.device.toKeyboard();
 
         if (wlr_keyboard.keymap == null) return;
+        // (a callout the pointer brought goes; the key is not its own)
+        if (event.state == .pressed) server.calloutQuiet();
         const grab = server.ime.grabFor(keyboard.device);
         // Keys an input method passes on were already looked at on the way in.
         const from_ime = keyboard.device.getVirtualKeyboard() != null and server.ime.input_method != null and grab == null and

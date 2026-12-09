@@ -69,6 +69,18 @@ pub const Font = struct {
         return font.f.height;
     }
 
+    /// How high a capital letter stands over the baseline, in pixels (the
+    /// font does not say: an H is measured).
+    pub fn capHeight(font: Font) i32 {
+        if (font.glyph('H')) |g| if (g.y > 0) return g.y;
+        return @max(1, @divTrunc(font.f.ascent * 7, 10));
+    }
+
+    /// Where the baseline of a line centred in [Y, Y+H) is (as `text` has it).
+    pub fn baseline(font: Font, y: i32, h: i32) i32 {
+        return y + @divTrunc(h - font.f.height, 2) + font.f.ascent;
+    }
+
     fn glyph(font: Font, cp: u32) ?*const FcftGlyph {
         return fcft_rasterize_char_utf32(font.f, cp, subpixel_none);
     }
@@ -192,12 +204,63 @@ pub const Canvas = struct {
         _ = pixman.Image.fillBoxes(.src, canvas.image, &color.pix(), 1, &box);
     }
 
+    /// Draw the shape INSIDE tells of (over the unit square, y downwards)
+    /// into the square of side D at X, Y, its edge smoothed, over what is
+    /// there.
+    pub fn shape(canvas: *Canvas, x: i32, y: i32, d: i32, color: Rgb, inside: *const fn (f32, f32) bool) void {
+        const Unit = struct {
+            d: f32,
+            f: *const fn (f32, f32) bool,
+            fn in(u: @This(), px: f32, py: f32) bool {
+                return u.f(px / u.d, py / u.d);
+            }
+        };
+        canvas.paint(x, y, d, d, color, Unit{ .d = @floatFromInt(d), .f = inside }, Unit.in);
+    }
+
+    /// Draw the shape INSIDE tells of (in pixels from X, Y; y downwards)
+    /// into the box W x H there, its edge smoothed, over what is there.
+    pub fn paint(canvas: *Canvas, x: i32, y: i32, w: i32, h: i32, color: Rgb, ctx: anytype, comptime inside: fn (@TypeOf(ctx), f32, f32) bool) void {
+        const n = 4; // samples a side in each pixel
+        var py: i32 = 0;
+        while (py < h) : (py += 1) {
+            if (y + py < 0 or y + py >= canvas.height) continue;
+            var px: i32 = 0;
+            while (px < w) : (px += 1) {
+                if (x + px < 0 or x + px >= canvas.width) continue;
+                var hits: u32 = 0;
+                for (0..n) |sy| {
+                    for (0..n) |sx| {
+                        const u = @as(f32, @floatFromInt(px)) + (@as(f32, @floatFromInt(sx)) + 0.5) / n;
+                        const v = @as(f32, @floatFromInt(py)) + (@as(f32, @floatFromInt(sy)) + 0.5) / n;
+                        if (inside(ctx, u, v)) hits += 1;
+                    }
+                }
+                if (hits == 0) continue;
+                // (premultiplied, laid over)
+                const a: u32 = hits * 255 / (n * n);
+                const at: usize = @intCast((y + py) * canvas.width + x + px);
+                const under = canvas.data[at];
+                const k = 255 - a;
+                const ch = struct {
+                    fn f(c: u32, a_: u32, un: u32, k_: u32) u32 {
+                        return @min(255, c * a_ / 255 + un * k_ / 255);
+                    }
+                }.f;
+                canvas.data[at] = ch(255, a, under >> 24, k) << 24 |
+                    ch(color.r, a, (under >> 16) & 0xff, k) << 16 |
+                    ch(color.g, a, (under >> 8) & 0xff, k) << 8 |
+                    ch(color.b, a, under & 0xff, k);
+            }
+        }
+    }
+
     /// Draw TEXT with its baseline box starting at X, vertically centred in
     /// [Y, Y+H). Stops before MAX_X. Returns the x after the last glyph.
     pub fn text(canvas: *Canvas, font: Font, str: []const u8, x: i32, y: i32, h: i32, max_x: i32, color: Rgb) i32 {
         const solid = pixman.Image.createSolidFill(&color.pix()) orelse return x;
         defer _ = solid.unref();
-        const baseline = y + @divTrunc(h - font.f.height, 2) + font.f.ascent;
+        const baseline = font.baseline(y, h);
         var pen = x;
         var it = std.unicode.Utf8View.initUnchecked(str).iterator();
         while (it.nextCodepointSlice()) |slice| {

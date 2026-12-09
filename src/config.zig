@@ -32,6 +32,12 @@ pub const Config = struct {
     ssh_keepalive: bool = true,
     /// Read what programs report about themselves (OSC 7501, OSC 9;4).
     program_status: bool = true,
+    /// Whether a tab's mark fades in and out when it comes (and for as long
+    /// as a program waits for an answer).
+    blink: bool = true,
+    /// Whether a tab tells by itself, in a callout under it, what the
+    /// program in it calls for.
+    callout: bool = true,
     /// How a session is attached to, ended and listed: shell command lines,
     /// `{name}` being the session's name. zmx by default; an empty `kill`
     /// or `list` means there is no such thing.
@@ -233,7 +239,7 @@ pub fn load() Config {
                 if (value != .boolean) break :blk false;
                 if (eql(u8, key, "reconnect")) cfg.ssh_reconnect = value.boolean else if (eql(u8, key, "keepalive")) cfg.ssh_keepalive = value.boolean else break :blk false;
             } else if (eql(u8, section, "attention")) {
-                if (eql(u8, key, "program_status") and value == .boolean) cfg.program_status = value.boolean else break :blk false;
+                if (eql(u8, key, "program_status") and value == .boolean) cfg.program_status = value.boolean else if (eql(u8, key, "blink") and value == .boolean) cfg.blink = value.boolean else if (eql(u8, key, "callout") and value == .boolean) cfg.callout = value.boolean else break :blk false;
             } else if (eql(u8, section, "share")) {
                 if (!eql(u8, key, "relays")) break :blk false;
                 var urls: std.ArrayList([]const u8) = .empty;
