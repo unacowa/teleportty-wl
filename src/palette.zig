@@ -30,7 +30,7 @@ extern "c" fn strftime(s: [*]u8, max: usize, format: [*:0]const u8, tm: *align(8
 
 // ---------------------------------------------------------------- what there is
 
-const Kind = enum { action, pane, session, window, host, new };
+const Kind = enum { action, pane, window, host, new };
 
 const Item = struct {
     kind: Kind,
@@ -180,10 +180,8 @@ var update_item: ?Item = null;
 /// What lists the sessions of this machine ([session] list).
 var list_cmd: []const u8 = "";
 
-/// The time teleportty-wl gave its answer at, and when the sessions of this
-/// machine were last looked at.
+/// The time teleportty-wl gave its answer at.
 var now_unix: u64 = 0;
-var viewed: std.StringHashMapUnmanaged(u64) = .empty;
 
 fn number(text: []const u8) u64 {
     return std.fmt.parseInt(u64, text, 10) catch 0;
@@ -250,8 +248,6 @@ fn load() bool {
             list_cmd = f[1];
         } else if (eq(u8, f[0], "now")) {
             now_unix = number(f[1]);
-        } else if (eq(u8, f[0], "viewed")) {
-            if (f[1].len > 0) viewed.put(arena, f[1], number(f[2])) catch {};
         } else if (eq(u8, f[0], "workspace")) {
             workspace = f[1];
         } else if (eq(u8, f[0], "key")) {
@@ -275,6 +271,52 @@ fn load() bool {
         }
     }
 
+    // The sessions of this machine that no window has, open or closed: they
+    // are offered as one window more, "orphans" (as many as one line to
+    // teleportty-wl takes).
+    var orphans: std.ArrayList(u8) = .empty;
+    var n_orphans: usize = 0;
+    var more_orphans: usize = 0;
+    if (popen(fmtZ("{s} 2>/dev/null", .{if (list_cmd.len > 0) list_cmd else "true"}), "r")) |f| {
+        defer _ = pclose(f);
+        var buf: [256]u8 = undefined;
+        next: while (fgets(&buf, buf.len, f)) |_| {
+            const name = std.mem.trim(u8, std.mem.sliceTo(&buf, 0), " \r\n");
+            if (!validName(name)) continue;
+            for (panes.items) |p| {
+                if (std.mem.eql(u8, p.host, hostname) and std.mem.eql(u8, p.session, name)) continue :next;
+            }
+            for (windows.items) |w| {
+                if (w.open) continue;
+                var names = std.mem.tokenizeAny(u8, w.rest, ", ");
+                while (names.next()) |s| {
+                    if (std.mem.eql(u8, s, name)) continue :next;
+                }
+            }
+            if (n_orphans >= 24 or orphans.items.len + name.len > 800) {
+                more_orphans += 1;
+                continue;
+            }
+            if (n_orphans > 0) orphans.append(arena, ' ') catch continue;
+            orphans.appendSlice(arena, name) catch continue;
+            n_orphans += 1;
+        }
+    }
+    const orphans_text = fmt("{d} session{s} no window has{s} · {s}", .{
+        n_orphans + more_orphans,
+        if (n_orphans + more_orphans == 1) "" else "s",
+        if (more_orphans > 0) fmt(" (takes {d})", .{n_orphans}) else "",
+        orphans.items,
+    });
+    const orphans_cmd = fmt("orphans {s}", .{orphans.items});
+    // (a window of that name there is already takes them: one line, not two)
+    var orphans_own = n_orphans > 0;
+    const takes = struct {
+        fn f(w: Window, some: bool) bool {
+            return some and std.mem.eql(u8, w.name, "orphans");
+        }
+    }.f;
+
     if (list_mode) {
         add(.{ .kind = .action, .title = "New window...", .detail = "one terminal on this machine", .cmd = "new-window", .ask = "Name of the new window (empty: window N)", .ask_empty = true });
         for (windows.items) |w| {
@@ -284,11 +326,28 @@ fn load() bool {
                 for (panes.items) |p| {
                     if (std.mem.eql(u8, p.window_id, w.id)) n += 1;
                 }
-                add(.{ .kind = .window, .title = w.name, .detail = fmt("open here · {d} session{s}", .{ n, if (n == 1) "" else "s" }), .hint = ago(w.at), .cmd = fmt("window {d}", .{w.n}) });
+                const t = takes(w, orphans_own);
+                if (t) orphans_own = false;
+                add(.{
+                    .kind = .window,
+                    .title = w.name,
+                    .detail = fmt("open here · {d} session{s}{s}{s}", .{ n, if (n == 1) "" else "s", if (t) " · + " else "", if (t) orphans_text else "" }),
+                    .hint = ago(w.at),
+                    .cmd = if (t) orphans_cmd else fmt("window {d}", .{w.n}),
+                });
             } else {
-                add(.{ .kind = .window, .title = w.name, .detail = w.rest, .hint = ago(w.at), .cmd = fmt("open-window {s}", .{w.id}) });
+                const t = takes(w, orphans_own);
+                if (t) orphans_own = false;
+                add(.{
+                    .kind = .window,
+                    .title = w.name,
+                    .detail = if (t) fmt("{s} · + {s}", .{ w.rest, orphans_text }) else w.rest,
+                    .hint = ago(w.at),
+                    .cmd = if (t) orphans_cmd else fmt("open-window {s}", .{w.id}),
+                });
             }
         }
+        if (orphans_own) add(.{ .kind = .window, .title = "orphans", .detail = orphans_text, .cmd = orphans_cmd });
         return true;
     }
 
@@ -327,8 +386,9 @@ fn load() bool {
     }
     add(.{ .kind = .action, .title = "Quit teleportty-wl", .detail = "sessions keep running", .alias = "exit", .cmd = "quit" });
 
-    // The sessions that are shown somewhere.
+    // The sessions that rang the bell and wait.
     for (panes.items) |p| {
+        if (!p.waiting) continue;
         const local = std.mem.eql(u8, p.host, hostname);
         const where = fmt("{s}{s}{s} · tab {s}{s}", .{
             if (local) "" else p.host, if (local) "" else " · ", p.window, p.tab, if (p.here) " · here" else "",
@@ -340,30 +400,8 @@ fn load() bool {
             .alias = p.host,
             .hint = ago(p.at),
             .cmd = fmt("goto {s} {s}", .{ p.host, p.session }),
-            .waiting = p.waiting,
+            .waiting = true,
         });
-    }
-    // Those of this machine that are not.
-    if (popen(fmtZ("{s} 2>/dev/null", .{if (list_cmd.len > 0) list_cmd else "true"}), "r")) |f| {
-        defer _ = pclose(f);
-        var buf: [256]u8 = undefined;
-        next: while (fgets(&buf, buf.len, f)) |_| {
-            const name = std.mem.trim(u8, std.mem.sliceTo(&buf, 0), " \r\n");
-            if (name.len == 0) continue;
-            for (panes.items) |p| {
-                if (std.mem.eql(u8, p.host, hostname) and std.mem.eql(u8, p.session, name)) continue :next;
-            }
-            var where: []const u8 = "not shown";
-            for (windows.items) |w| {
-                if (w.open) continue;
-                var names = std.mem.tokenizeAny(u8, w.rest, ", ");
-                while (names.next()) |s| {
-                    if (std.mem.eql(u8, s, name)) where = fmt("in closed window {s}", .{w.name});
-                }
-            }
-            const own = arena.dupe(u8, name) catch continue;
-            add(.{ .kind = .session, .title = own, .detail = where, .hint = ago(viewed.get(own) orelse 0), .cmd = fmt("open {s} {s}", .{ hostname, own }) });
-        }
     }
 
     addHost(hostname);
@@ -382,11 +420,36 @@ fn load() bool {
     for (windows.items) |w| {
         if (w.open) {
             if (w.rest.len > 0) continue; // the one we are in
-            add(.{ .kind = .window, .title = w.name, .detail = "go to window", .hint = ago(w.at), .cmd = fmt("window {d}", .{w.n}) });
+            // (found by what it holds as well)
+            var held: std.ArrayList(u8) = .empty;
+            for (panes.items) |p| {
+                if (!std.mem.eql(u8, p.window_id, w.id)) continue;
+                if (held.items.len > 0) held.appendSlice(arena, ", ") catch {};
+                if (!std.mem.eql(u8, p.host, hostname)) held.print(arena, "{s}:", .{p.host}) catch {};
+                held.appendSlice(arena, p.session) catch {};
+            }
+            const t = takes(w, orphans_own);
+            if (t) orphans_own = false;
+            add(.{
+                .kind = .window,
+                .title = w.name,
+                .detail = fmt("go to window · {s}{s}{s}", .{ held.items, if (t) " · + " else "", if (t) orphans_text else "" }),
+                .hint = ago(w.at),
+                .cmd = if (t) orphans_cmd else fmt("window {d}", .{w.n}),
+            });
         } else {
-            add(.{ .kind = .window, .title = w.name, .detail = fmt("open closed window · {s}", .{w.rest}), .hint = ago(w.at), .cmd = fmt("open-window {s}", .{w.id}) });
+            const t = takes(w, orphans_own);
+            if (t) orphans_own = false;
+            add(.{
+                .kind = .window,
+                .title = w.name,
+                .detail = fmt("open closed window · {s}{s}{s}", .{ w.rest, if (t) " · + " else "", if (t) orphans_text else "" }),
+                .hint = ago(w.at),
+                .cmd = if (t) orphans_cmd else fmt("open-window {s}", .{w.id}),
+            });
         }
     }
+    if (orphans_own) add(.{ .kind = .window, .title = "orphans", .detail = orphans_text, .alias = "sessions not shown", .cmd = orphans_cmd });
     for (windows.items) |w| {
         if (w.open) continue;
         add(.{
@@ -491,8 +554,8 @@ fn filter() void {
 
     if (typed.len == 0) {
         const sections = [_]struct { []const u8, Kind, bool }{
-            .{ "Waiting for you", .pane, true }, .{ "Actions", .action, false }, .{ "Sessions", .pane, false },
-            .{ "Sessions not shown", .session, false }, .{ "Windows", .window, false }, .{ "Machines", .host, false },
+            .{ "Waiting for you", .pane, true }, .{ "Actions", .action, false },
+            .{ "Windows", .window, false }, .{ "Machines", .host, false },
         };
         for (sections) |s| {
             var first = true;
@@ -622,7 +685,7 @@ fn draw() void {
     const field_x = 1 + (if (prompt.len > 0) textWidth(prompt) + 1 else 0) + 2;
     if (query.items.len == 0 and asking == null) {
         fg(c_dim);
-        _ = clip(if (list_mode) "Open a window of this workspace, or a new one" else "Search actions, sessions, windows, machines", cols -| (field_x + 1), c_dim, null);
+        _ = clip(if (list_mode) "Open a window of this workspace, or a new one" else "Search actions, windows, machines", cols -| (field_x + 1), c_dim, null);
     } else {
         fg(c_fg);
         _ = clip(query.items, cols -| (field_x + 1), c_fg, null);

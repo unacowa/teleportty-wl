@@ -59,7 +59,7 @@ const btn_middle = 0x112;
 const btn_left = 0x110;
 const bar_height = 28;
 /// The button at the right end of the tab bar (opens the palette).
-const version = "0.1.9" ++ (if (@import("build_options").release) "" else "-dev");
+const version = "0.1.10" ++ (if (@import("build_options").release) "" else "-dev");
 const bar_button = 34;
 /// The "+" after the last tab, and the "x" at the right end of a tab.
 const bar_plus = 30;
@@ -1588,6 +1588,9 @@ const Server = struct {
     /// The name the next new window gets.
     pending_name: [64]u8 = undefined,
     pending_name_len: usize = 0,
+    /// The sessions of this machine the next window is to show, a tab each,
+    /// names apart by spaces ("": one new session, as ever).
+    pending_sessions: []const u8 = "",
     wl_backend: ?*wlr.Backend = null,
     host_keymap: ?*xkb.Keymap = null,
     /// False while the desktop's keyboard is in some other program's window.
@@ -1994,12 +1997,27 @@ const Server = struct {
             server.moving = null;
             server.moveTab(tab, window);
         }
+        if (window.tabs.items.len == 0 and server.pending_sessions.len > 0) server.tabsOf(window, server.pending_sessions);
+        server.pending_sessions = "";
         if (window.tabs.items.len == 0) {
             server.newTab(window, hostname, null) catch |err| {
                 log.err("failed to open the first tab: {}", .{err});
             };
         }
         server.arrange(window);
+    }
+
+    /// A tab in WINDOW for each of the sessions of this machine named in
+    /// NAMES, in that order, after the tab shown; the first of them is the
+    /// one shown then.
+    fn tabsOf(server: *Server, window: *Window, names: []const u8) void {
+        const first = if (window.tabs.items.len == 0) 0 else window.cur + 1;
+        var it = std.mem.tokenizeScalar(u8, names, ' ');
+        while (it.next()) |name| {
+            if (server.isShown(hostname, name)) continue;
+            server.newTab(window, hostname, name) catch |err| log.err("failed to open a tab: {}", .{err});
+        }
+        if (first < window.tabs.items.len) window.cur = first;
     }
 
     // ------------------------------------------------------------ foot
@@ -4694,6 +4712,55 @@ const Server = struct {
         server.pending_name_len = 0;
     }
 
+    /// Whether some pane of an open window is of this session.
+    fn isShown(server: *Server, host: []const u8, session: []const u8) bool {
+        for (server.windows.items) |w| {
+            for (w.tabs.items) |tab| {
+                var panes: std.ArrayList(*Pane) = .empty;
+                defer panes.deinit(gpa);
+                collect(tab.root, &panes);
+                for (panes.items) |pane| {
+                    if (std.mem.eql(u8, pane.host, host) and std.mem.eql(u8, pane.session, session)) return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    /// The sessions of this machine named in NAMES (those no window has) go,
+    /// a tab each, to the window "orphans": the open one, else the closed one
+    /// opened, else a new one.
+    fn openOrphans(server: *Server, names: []const u8) void {
+        for (server.windows.items) |w| {
+            if (w.listing or !std.mem.eql(u8, w.name(), "orphans")) continue;
+            server.tabsOf(w, names);
+            server.raise(w);
+            server.arrange(w);
+            return server.saveNow();
+        }
+        if (server.findClosed("orphans")) |i| {
+            server.openClosed(i);
+            const w = server.current orelse return;
+            if (w.listing or !std.mem.eql(u8, w.name(), "orphans")) return;
+            server.tabsOf(w, names);
+            server.arrange(w);
+            return server.saveNow();
+        }
+        if (server.listingWindow()) |w| {
+            server.claim(w, "orphans");
+            server.tabsOf(w, names);
+            if (w.tabs.items.len == 0) server.newTab(w, hostname, null) catch |err| log.err("orphans: {}", .{err});
+            server.arrange(w);
+            server.saveNow();
+            return;
+        }
+        server.setPendingName("orphans");
+        server.pending_sessions = names;
+        server.createOutput();
+        server.pending_name_len = 0;
+        server.pending_sessions = "";
+    }
+
     /// The relays have told what the workspace holds (it was not here before).
     fn listReady(server: *Server) void {
         const w = server.listingWindow() orelse return;
@@ -4739,15 +4806,6 @@ const Server = struct {
         out.print("workspace\t{s}\n", .{server.ws.name});
         out.print("sessions\t{s}\n", .{cfg.session_list});
         out.print("now\t{d}\n", .{nowUnix()});
-        {
-            // The sessions of this machine (the palette lists those that
-            // are shown nowhere, too).
-            var vi = server.viewed.iterator();
-            while (vi.next()) |e| {
-                const cut = std.mem.indexOfScalar(u8, e.key_ptr.*, '/') orelse continue;
-                if (std.mem.eql(u8, e.key_ptr.*[0..cut], hostname)) out.print("viewed\t{s}\t{d}\n", .{ e.key_ptr.*[cut + 1 ..], e.value_ptr.at });
-            }
-        }
         {
             var arena = std.heap.ArenaAllocator.init(gpa);
             defer arena.deinit();
@@ -5596,6 +5654,17 @@ const Server = struct {
             const name = std.mem.trim(u8, line[10..], " ");
             if (name.len > 0 and !nameOk(name)) return out.print("error: a name is 1 to 64 bytes, without control characters, \" or \\\n", .{});
             server.newWindow(name);
+            return out.print("ok\n", .{});
+        }
+        if (std.mem.startsWith(u8, line, "orphans ")) {
+            // A window of these sessions of this machine, a tab each.
+            var it = std.mem.tokenizeScalar(u8, line[8..], ' ');
+            var n: usize = 0;
+            while (it.next()) |name| : (n += 1) {
+                if (!validName(name)) return out.print("error: bad name\n", .{});
+            }
+            if (n == 0) return out.print("error: orphans SESSION...\n", .{});
+            server.openOrphans(line[8..]);
             return out.print("ok\n", .{});
         }
         if (std.mem.startsWith(u8, line, "show-window ")) {

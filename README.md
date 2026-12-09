@@ -160,6 +160,7 @@ teleportty-wl --version
 teleportty-wl msg rename-workspace NAME                  # name of the workspace (in the title of the desktop's window)
 teleportty-wl msg window-list                            # show the list on screen
 teleportty-wl msg open HOST SESSION    # through ssh unless HOST is local
+teleportty-wl msg orphans SESSION...   # these sessions of this machine, a tab each, in the window "orphans"
 teleportty-wl msg connect HOST         # a new session on HOST; adds HOST to the workspace's machines
 teleportty-wl msg machines             # the workspace's machines
 teleportty-wl msg forget-machine HOST  # take it off the list
@@ -178,16 +179,18 @@ A middle click pastes the primary selection into the field.
   the window (ends its sessions; asks first), start sharing (puts the UUID on
   the clipboard and shows it) and stop it, rename the workspace, quit. The
   assigned key is at the right.
-- **Sessions**: wherever a session is, in any tab of any window, choosing it
-  goes there. Those that rang the bell and wait are at the top.
-- **Sessions not shown**: zmx sessions of this machine that are shown nowhere.
-  Choosing one opens it in a new tab.
+- **Waiting for you**: the sessions that rang the bell and wait, at the top;
+  choosing one goes there.
 - **Windows**: go to another open window, open a closed one, delete a closed
-  one with its sessions (asks first).
-- **Last viewed**: at the right of a session's line is when it was last looked
-  at (`viewed now`, `viewed 5 min ago`, `viewed 3 h ago`, `viewed 4 d ago`, a
-  date after 30 days); at the right of a window's line, the latest of its
-  sessions. A session counts as looked at while its pane has the keyboard and
+  one with its sessions (asks first). Typing the name of a session finds the
+  window that holds it.
+- **orphans**: when this machine has sessions that no window holds, open or
+  closed (made by other means, or left behind), the windows have one more,
+  `orphans`. Choosing it opens a window of that name with a tab for each of
+  them; a window named `orphans` that is there already takes them instead.
+- **Last viewed**: at the right of a window's line is when one of its sessions
+  was last looked at (`viewed now`, `viewed 5 min ago`, `viewed 3 h ago`,
+  `viewed 4 d ago`, a date after 30 days). A session counts as looked at while its pane has the keyboard and
   this window has the desktop's focus. teleportty-wl keeps these times itself
   (in the workspace's state file); the session tool is neither asked nor told,
   so attaching to a session by other means does not count. Sessions that were
@@ -501,7 +504,7 @@ are shell command lines in which `{name}` is replaced by the session's name
 [session]
 attach = "zmx attach {name}"     # for a new session, the words of [terminal] command follow
 kill   = "zmx kill {name}"       # when a tab is closed or a window deleted
-list   = "zmx ls --short"        # for choosing a new name, and the palette's "Sessions not shown"
+list   = "zmx ls --short"        # for choosing a new name, and the palette's "orphans"
 ```
 
 For tmux: `attach = "tmux new-session -A -s {name}"`,
