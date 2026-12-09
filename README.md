@@ -184,6 +184,15 @@ A middle click pastes the primary selection into the field.
   Choosing one opens it in a new tab.
 - **Windows**: go to another open window, open a closed one, delete a closed
   one with its sessions (asks first).
+- **Last viewed**: at the right of a session's line is when it was last looked
+  at (`viewed now`, `viewed 5 min ago`, `viewed 3 h ago`, `viewed 4 d ago`, a
+  date after 30 days); at the right of a window's line, the latest of its
+  sessions. A session counts as looked at while its pane has the keyboard and
+  this window has the desktop's focus. teleportty-wl keeps these times itself
+  (in the workspace's state file); the session tool is neither asked nor told,
+  so attaching to a session by other means does not count. Sessions that were
+  never looked at since this was introduced show nothing. The 300 most recent
+  are kept, for 400 days.
 - **Machines**: this machine, machines that have panes, the machines of the
   workspace's list, and machines named in `~/.ssh/config`. Choosing one starts
   a new session there. `Connect to machine...` takes a name (an ssh host alias,
@@ -204,7 +213,8 @@ what it does is `teleportty-wl msg ...`.
 Only the layout of windows, tabs and splits (which session of which machine is
 where) is put, encrypted, on Nostr relays. The terminals themselves come
 through ssh. The format is the predecessor's (`teleportty/v2/index` and
-`teleportty/v2/window/<id>`).
+`teleportty/v2/window/<id>`), with one document more that the predecessor
+ignores (`teleportty/v2/viewed`, below).
 
 ```sh
 teleportty-wl msg share          # make this workspace shared; prints the UUID
@@ -230,6 +240,11 @@ teleportty-wl msg unshare        # stop sharing on this machine (what is on the 
   copy left on a relay does not bring the window back).
 - The workspace's name, its list of machines and the order of windows are
   shared too.
+- When each session was last looked at ("Palette") is shared as one document:
+  every machine keeps the later time of each session, so looking at a session
+  anywhere counts everywhere. It is sent at most once a minute, and every five
+  minutes while a pane keeps the keyboard. The clocks of the machines are
+  trusted (a time more than ten minutes ahead is not taken).
 - Not shared: which windows are open, the current tab, focus, window sizes.
 - The relays are talked to by a separate process (the same executable started
   as `teleportty-wl sync UUID`; `teleportty-sync` in `ps`). It ends with

@@ -24,6 +24,9 @@ extern "c" fn cfmakeraw(t: *Termios) void;
 extern "c" fn popen(command: [*:0]const u8, mode: [*:0]const u8) ?*anyopaque;
 extern "c" fn pclose(f: *anyopaque) c_int;
 extern "c" fn fgets(buf: [*]u8, n: c_int, f: *anyopaque) ?[*]u8;
+/// (the buffer is libc's `struct tm`, which is smaller)
+extern "c" fn localtime_r(t: *const i64, tm: *align(8) [128]u8) ?*anyopaque;
+extern "c" fn strftime(s: [*]u8, max: usize, format: [*:0]const u8, tm: *align(8) const [128]u8) usize;
 
 // ---------------------------------------------------------------- what there is
 
@@ -177,6 +180,32 @@ var update_item: ?Item = null;
 /// What lists the sessions of this machine ([session] list).
 var list_cmd: []const u8 = "";
 
+/// The time teleportty-wl gave its answer at, and when the sessions of this
+/// machine were last looked at.
+var now_unix: u64 = 0;
+var viewed: std.StringHashMapUnmanaged(u64) = .empty;
+
+fn number(text: []const u8) u64 {
+    return std.fmt.parseInt(u64, text, 10) catch 0;
+}
+
+/// When something was last looked at, as shown at the right of its line
+/// ("" if it is not known).
+fn ago(at: u64) []const u8 {
+    if (at == 0 or now_unix == 0) return "";
+    const d = now_unix -| at;
+    if (d < 60) return "viewed now";
+    if (d < 60 * 60) return fmt("viewed {d} min ago", .{d / 60});
+    if (d < 24 * 60 * 60) return fmt("viewed {d} h ago", .{d / (60 * 60)});
+    if (d < 30 * 24 * 60 * 60) return fmt("viewed {d} d ago", .{d / (24 * 60 * 60)});
+    var tm: [128]u8 align(8) = undefined;
+    const t: i64 = @intCast(at);
+    if (localtime_r(&t, &tm) == null) return "";
+    var buf: [32]u8 = undefined;
+    const n = strftime(&buf, buf.len, "%Y-%m-%d", &tm);
+    return fmt("viewed {s}", .{buf[0..n]});
+}
+
 fn fmtZ(comptime f: []const u8, args: anytype) [*:0]const u8 {
     return (std.fmt.allocPrintSentinel(arena, f, args, 0) catch return "true").ptr;
 }
@@ -184,8 +213,8 @@ fn fmtZ(comptime f: []const u8, args: anytype) [*:0]const u8 {
 fn load() bool {
     const data = ask("palette-data") orelse return false;
 
-    const Pane = struct { host: []const u8, session: []const u8, title: []const u8, window: []const u8, tab: []const u8, waiting: bool, here: bool, window_id: []const u8 };
-    const Window = struct { open: bool, id: []const u8, name: []const u8, rest: []const u8, n: usize };
+    const Pane = struct { host: []const u8, session: []const u8, title: []const u8, window: []const u8, tab: []const u8, waiting: bool, here: bool, window_id: []const u8, at: u64 };
+    const Window = struct { open: bool, id: []const u8, name: []const u8, rest: []const u8, n: usize, at: u64 };
     var panes: std.ArrayList(Pane) = .empty;
     var windows: std.ArrayList(Window) = .empty;
     var n_open: usize = 0;
@@ -219,16 +248,20 @@ fn load() bool {
             if (f[1].len > 0) machines.append(arena, f[1]) catch {};
         } else if (eq(u8, f[0], "sessions")) {
             list_cmd = f[1];
+        } else if (eq(u8, f[0], "now")) {
+            now_unix = number(f[1]);
+        } else if (eq(u8, f[0], "viewed")) {
+            if (f[1].len > 0) viewed.put(arena, f[1], number(f[2])) catch {};
         } else if (eq(u8, f[0], "workspace")) {
             workspace = f[1];
         } else if (eq(u8, f[0], "key")) {
             if (f[1].len > 0 and f[2].len > 0 and !keys.contains(f[1])) keys.put(arena, f[1], f[2]) catch {};
         } else if (eq(u8, f[0], "pane")) {
-            panes.append(arena, .{ .host = f[1], .session = f[2], .title = f[3], .window = f[4], .tab = f[5], .waiting = f[6].len > 0, .here = f[7].len > 0, .window_id = f[8] }) catch {};
+            panes.append(arena, .{ .host = f[1], .session = f[2], .title = f[3], .window = f[4], .tab = f[5], .waiting = f[6].len > 0, .here = f[7].len > 0, .window_id = f[8], .at = number(f[9]) }) catch {};
         } else if (eq(u8, f[0], "window")) {
             const open = eq(u8, f[1], "open");
             if (open) n_open += 1;
-            windows.append(arena, .{ .open = open, .id = f[2], .name = f[3], .rest = f[4], .n = n_open }) catch {};
+            windows.append(arena, .{ .open = open, .id = f[2], .name = f[3], .rest = f[4], .n = n_open, .at = number(f[5]) }) catch {};
         }
     }
 
@@ -251,9 +284,9 @@ fn load() bool {
                 for (panes.items) |p| {
                     if (std.mem.eql(u8, p.window_id, w.id)) n += 1;
                 }
-                add(.{ .kind = .window, .title = w.name, .detail = fmt("open here · {d} session{s}", .{ n, if (n == 1) "" else "s" }), .cmd = fmt("window {d}", .{w.n}) });
+                add(.{ .kind = .window, .title = w.name, .detail = fmt("open here · {d} session{s}", .{ n, if (n == 1) "" else "s" }), .hint = ago(w.at), .cmd = fmt("window {d}", .{w.n}) });
             } else {
-                add(.{ .kind = .window, .title = w.name, .detail = w.rest, .cmd = fmt("open-window {s}", .{w.id}) });
+                add(.{ .kind = .window, .title = w.name, .detail = w.rest, .hint = ago(w.at), .cmd = fmt("open-window {s}", .{w.id}) });
             }
         }
         return true;
@@ -305,6 +338,7 @@ fn load() bool {
             .title = p.session,
             .detail = if (p.title.len > 0 and !std.mem.eql(u8, p.title, p.session)) fmt("{s} · {s}", .{ p.title, where }) else where,
             .alias = p.host,
+            .hint = ago(p.at),
             .cmd = fmt("goto {s} {s}", .{ p.host, p.session }),
             .waiting = p.waiting,
         });
@@ -328,7 +362,7 @@ fn load() bool {
                 }
             }
             const own = arena.dupe(u8, name) catch continue;
-            add(.{ .kind = .session, .title = own, .detail = where, .cmd = fmt("open {s} {s}", .{ hostname, own }) });
+            add(.{ .kind = .session, .title = own, .detail = where, .hint = ago(viewed.get(own) orelse 0), .cmd = fmt("open {s} {s}", .{ hostname, own }) });
         }
     }
 
@@ -348,9 +382,9 @@ fn load() bool {
     for (windows.items) |w| {
         if (w.open) {
             if (w.rest.len > 0) continue; // the one we are in
-            add(.{ .kind = .window, .title = w.name, .detail = "go to window", .cmd = fmt("window {d}", .{w.n}) });
+            add(.{ .kind = .window, .title = w.name, .detail = "go to window", .hint = ago(w.at), .cmd = fmt("window {d}", .{w.n}) });
         } else {
-            add(.{ .kind = .window, .title = w.name, .detail = fmt("open closed window · {s}", .{w.rest}), .cmd = fmt("open-window {s}", .{w.id}) });
+            add(.{ .kind = .window, .title = w.name, .detail = fmt("open closed window · {s}", .{w.rest}), .hint = ago(w.at), .cmd = fmt("open-window {s}", .{w.id}) });
         }
     }
     for (windows.items) |w| {

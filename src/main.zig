@@ -59,7 +59,7 @@ const btn_middle = 0x112;
 const btn_left = 0x110;
 const bar_height = 28;
 /// The button at the right end of the tab bar (opens the palette).
-const version = "0.1.8" ++ (if (@import("build_options").release) "" else "-dev");
+const version = "0.1.9" ++ (if (@import("build_options").release) "" else "-dev");
 const bar_button = 34;
 /// The "+" after the last tab, and the "x" at the right end of a tab.
 const bar_plus = 30;
@@ -702,6 +702,8 @@ fn idOk(id: []const u8) bool {
 
 const d_index = "teleportty/v2/index";
 const d_window = "teleportty/v2/window/";
+/// When each session was last looked at ("last viewed" below).
+const d_viewed = "teleportty/v2/viewed";
 /// The stamp of a deletion: nothing is newer.
 const stamp_deleted: u64 = std.math.maxInt(u64);
 /// How long the mark of a deleted window is remembered here (seconds).
@@ -1552,6 +1554,14 @@ const Server = struct {
     sync_fails: u32 = 0,
     /// Per d-tag, the newest stamp (revision, time) known to be on the relays.
     seen: std.StringHashMapUnmanaged([2]u64) = .empty,
+    /// When each session was last looked at, by "HOST/SESSION" (see "last
+    /// viewed" below).
+    viewed: std.StringHashMapUnmanaged(Viewed) = .empty,
+    /// The time of the newest such document known to be on the relays.
+    viewed_at: u64 = 0,
+    viewed_timer: ?*wl.EventSource = null,
+    /// When that timer fires (unix time; 0: it is not set).
+    viewed_due: u64 = 0,
     /// What the helper last said about a publish: accepted by N of M relays.
     sync_ok: u32 = 0,
     sync_of: u32 = 0,
@@ -1671,6 +1681,7 @@ const Server = struct {
         server.save_timer = try loop.addTimer(*Server, saveTimer, server);
         server.sync_timer = try loop.addTimer(*Server, syncTimer, server);
         server.sync_restart = try loop.addTimer(*Server, syncRestart, server);
+        server.viewed_timer = try loop.addTimer(*Server, viewedTimer, server);
         server.update_timer = try loop.addTimer(*Server, updateTimer, server);
         if (server.updatesOn()) server.update_timer.?.timerUpdate(5000) catch {};
         _ = try loop.addSignal(*Server, @intFromEnum(posix.SIG.TERM), onSignal, server);
@@ -2391,6 +2402,7 @@ const Server = struct {
         const last = server.windows.items.len <= 1;
         if (last) {
             // Nothing left on screen: leave. The sessions stay in zmx.
+            server.viewedNow();
             server.saveNow();
             server.leaving = true;
             server.wl_server.terminate();
@@ -3171,13 +3183,18 @@ const Server = struct {
         };
         server.ime.focus(if (target) |t| t.xdg_toplevel.base.surface else null, server.imeOrigin(target));
         if (server.active == target) return;
-        if (server.active) |old| _ = old.xdg_toplevel.setActivated(false);
+        if (server.active) |old| {
+            _ = old.xdg_toplevel.setActivated(false);
+            // (looked at until now)
+            if (old.pane) |pane| server.noteViewed(pane);
+        }
         server.active = target;
         const t = target orelse {
             server.seat.keyboardClearFocus();
             return;
         };
         _ = t.xdg_toplevel.setActivated(true);
+        if (t.pane) |pane| server.noteViewed(pane);
         const surface = t.xdg_toplevel.base.surface;
         server.enter(surface);
     }
@@ -3344,6 +3361,7 @@ const Server = struct {
 
     /// Detach: keep the layout on disk and the sessions in zmx, close the window.
     fn leave(server: *Server) void {
+        server.viewedNow();
         server.saveNow();
         server.leaving = true;
         server.wl_server.terminate();
@@ -3426,6 +3444,13 @@ const Server = struct {
                 const copy = gpa.dupe(u8, e.key_ptr.*) catch continue;
                 server.deleted.append(gpa, .{ .id = copy, .at = jsonU64(e.value_ptr.*) }) catch gpa.free(copy);
             }
+        };
+        if (parsed.value.object.get("viewed")) |vv| if (vv == .object) {
+            var it = vv.object.iterator();
+            while (it.next()) |e| {
+                if (viewedKeyOk(e.key_ptr.*)) _ = server.viewedPut(e.key_ptr.*, jsonU64(e.value_ptr.*));
+            }
+            server.viewedTrim();
         };
         const ws = parsed.value.object.get("windows") orelse {
             // The first format held one window, with its fields at the top.
@@ -3731,6 +3756,9 @@ const Server = struct {
         var it = server.seen.keyIterator();
         while (it.next()) |k| gpa.free(k.*);
         server.seen.clearRetainingCapacity();
+        server.viewed_at = 0;
+        var vi = server.viewed.valueIterator();
+        while (vi.next()) |v| v.there = 0;
         server.sync_ready = false;
     }
 
@@ -3792,6 +3820,7 @@ const Server = struct {
             } else if (server.adopt_first) server.adoptFirst();
             server.adopt_first = false;
             server.syncTick();
+            server.viewedSoon(5);
         } else if (eq(u8, ev.string, "published")) {
             server.sync_ok = @intCast(@min(jsonU64(o.get("ok")), 1000));
             server.sync_of = @intCast(@min(jsonU64(o.get("of")), 1000));
@@ -4078,6 +4107,7 @@ const Server = struct {
         if (parsed.value != .object) return;
         const o = parsed.value.object;
         if (jsonU64(o.get("version")) != 2) return;
+        if (std.mem.eql(u8, d, d_viewed)) return server.mergeViewed(o);
         const stamp = [2]u64{ jsonU64(o.get("revision")), jsonU64(o.get("updated_at")) };
 
         if (std.mem.eql(u8, d, d_index)) {
@@ -4312,6 +4342,209 @@ const Server = struct {
         server.applyRemote(window, parsed.value.object);
     }
 
+    // ------------------------------------------------------------ last viewed
+    //
+    // When each session was last looked at: the last time its pane had the
+    // keyboard, here or on another device of the workspace. It is this
+    // program's own record (the session tool is neither asked nor told),
+    // kept in the state file, and shared as one document of which every
+    // device keeps the later time of each session.
+
+    const Viewed = struct {
+        at: u64,
+        /// What the newest document on the relays says of it (0: nothing).
+        there: u64 = 0,
+    };
+    /// No more sessions than this are remembered, and none for longer.
+    const viewed_max = 300;
+    const viewed_keep = 400 * 24 * 60 * 60;
+
+    fn viewedKey(buf: []u8, host: []const u8, session: []const u8) ?[]const u8 {
+        return std.fmt.bufPrint(buf, "{s}/{s}", .{ if (isLocalHost(host)) hostname else host, session }) catch null;
+    }
+
+    fn viewedKeyOk(key: []const u8) bool {
+        const cut = std.mem.indexOfScalar(u8, key, '/') orelse return false;
+        return hostOk(key[0..cut]) and validName(key[cut + 1 ..]);
+    }
+
+    /// The time SESSION on HOST was last looked at (0: not known).
+    fn viewedOf(server: *Server, host: []const u8, session: []const u8) u64 {
+        var buf: [160]u8 = undefined;
+        const key = viewedKey(&buf, host, session) orelse return 0;
+        return if (server.viewed.get(key)) |v| v.at else 0;
+    }
+
+    /// KEY was looked at at AT, if that is news.
+    fn viewedPut(server: *Server, key: []const u8, at: u64) ?*Viewed {
+        if (at == 0) return null;
+        if (server.viewed.getPtr(key)) |v| {
+            if (at > v.at) v.at = at;
+            return v;
+        }
+        const copy = gpa.dupe(u8, key) catch return null;
+        server.viewed.put(gpa, copy, .{ .at = at }) catch {
+            gpa.free(copy);
+            return null;
+        };
+        return server.viewed.getPtr(key);
+    }
+
+    /// PANE is being looked at, or was until now.
+    fn noteViewed(server: *Server, pane: *Pane) void {
+        var buf: [160]u8 = undefined;
+        const key = viewedKey(&buf, pane.host, pane.session) orelse return;
+        _ = server.viewedPut(key, nowUnix());
+        // Not at every change of tab: the file and the relays hear of it
+        // within the minute.
+        server.viewedSoon(60);
+    }
+
+    /// The pane that has the keyboard, at a moment worth recording.
+    fn viewedNow(server: *Server) void {
+        const t = server.active orelse return;
+        const pane = t.pane orelse return;
+        var buf: [160]u8 = undefined;
+        const key = viewedKey(&buf, pane.host, pane.session) orelse return;
+        _ = server.viewedPut(key, nowUnix());
+    }
+
+    fn viewedSoon(server: *Server, seconds: u64) void {
+        const now = nowUnix();
+        if (server.viewed_due != 0 and server.viewed_due <= now + seconds) return;
+        const timer = server.viewed_timer orelse return;
+        timer.timerUpdate(@intCast(seconds * 1000)) catch return;
+        server.viewed_due = now + seconds;
+    }
+
+    fn viewedTimer(server: *Server) c_int {
+        server.viewed_due = 0;
+        if (server.leaving) return 0;
+        // A pane that keeps the keyboard is looked at all the while.
+        if (server.active) |t| if (t.pane != null) {
+            server.viewedNow();
+            server.viewedSoon(300);
+        };
+        server.viewedTrim();
+        server.viewedPublish();
+        server.saveNow();
+        return 0;
+    }
+
+    /// Drop what is too old, and the oldest of what is too many.
+    fn viewedTrim(server: *Server) void {
+        const now = nowUnix();
+        var cut: u64 = now -| viewed_keep;
+        if (server.viewed.count() > viewed_max) {
+            var times: std.ArrayList(u64) = .empty;
+            defer times.deinit(gpa);
+            var vi = server.viewed.valueIterator();
+            while (vi.next()) |v| times.append(gpa, v.at) catch return;
+            std.mem.sort(u64, times.items, {}, std.sort.desc(u64));
+            cut = @max(cut, times.items[viewed_max - 1]);
+        }
+        var gone: std.ArrayList([]const u8) = .empty;
+        defer gone.deinit(gpa);
+        var it = server.viewed.iterator();
+        while (it.next()) |e| {
+            if (e.value_ptr.at < cut) gone.append(gpa, e.key_ptr.*) catch return;
+        }
+        for (gone.items) |key| {
+            if (server.viewed.fetchRemove(key)) |kv| gpa.free(kv.key);
+        }
+    }
+
+    /// Tell the relays, if something here is later than what they hold.
+    fn viewedPublish(server: *Server) void {
+        const sync = server.sync orelse return;
+        if (!server.sync_ready or server.leaving) return;
+        var later = false;
+        var vi = server.viewed.valueIterator();
+        while (vi.next()) |v| {
+            if (v.at > v.there) later = true;
+        }
+        if (!later) return;
+
+        const at = @max(nowUnix(), server.viewed_at + 1);
+        var doc: std.ArrayList(u8) = .empty;
+        defer doc.deinit(gpa);
+        doc.print(gpa, "{{\"version\":2,\"updated_at\":{d},\"viewed\":{{", .{at}) catch return;
+        var it = server.viewed.iterator();
+        var n: usize = 0;
+        while (it.next()) |e| : (n += 1) {
+            doc.print(gpa, "{s}\"{s}\":{d}", .{ if (n > 0) "," else "", e.key_ptr.*, e.value_ptr.at }) catch return;
+        }
+        doc.appendSlice(gpa, "}}") catch return;
+        sync.put(d_viewed, doc.items, at);
+        server.viewed_at = at;
+        vi = server.viewed.valueIterator();
+        while (vi.next()) |v| v.there = v.at;
+    }
+
+    /// A copy a relay holds of that document: the later time of each
+    /// session is kept. If it is the newest copy, it is what the relays
+    /// hold now, and what it lacks is told to them again.
+    fn mergeViewed(server: *Server, o: std.json.ObjectMap) void {
+        const map = o.get("viewed") orelse return;
+        if (map != .object) return;
+        const now = nowUnix();
+        const at = jsonU64(o.get("updated_at"));
+        const newest = at > server.viewed_at;
+        if (newest) {
+            server.viewed_at = at;
+            var vi = server.viewed.valueIterator();
+            while (vi.next()) |v| v.there = 0;
+        }
+        var changed = false;
+        var it = map.object.iterator();
+        while (it.next()) |e| {
+            const t = jsonU64(e.value_ptr.*);
+            // (a clock that runs ahead must not win for ever)
+            if (t == 0 or t > now + 600 or now -| t > viewed_keep) continue;
+            if (!viewedKeyOk(e.key_ptr.*)) continue;
+            const before = if (server.viewed.get(e.key_ptr.*)) |v| v.at else 0;
+            const v = server.viewedPut(e.key_ptr.*, t) orelse continue;
+            if (newest) v.there = t;
+            if (v.at != before) changed = true;
+        }
+        server.viewedTrim();
+        var vi = server.viewed.valueIterator();
+        while (vi.next()) |v| {
+            if (v.at > v.there) {
+                server.viewedSoon(60);
+                break;
+            }
+        }
+        if (changed) server.saveNow();
+    }
+
+    /// The latest time any session of a closed window was looked at.
+    fn viewedRecord(server: *Server, record: []const u8) u64 {
+        const parsed = std.json.parseFromSlice(std.json.Value, gpa, record, .{ .allocate = .alloc_always }) catch return 0;
+        defer parsed.deinit();
+        if (parsed.value != .object) return 0;
+        const tabs = parsed.value.object.get("tabs") orelse return 0;
+        if (tabs != .array) return 0;
+        var at: u64 = 0;
+        for (tabs.array.items) |t| {
+            if (t == .object) if (t.object.get("layout")) |l| server.viewedNode(l, &at);
+        }
+        return at;
+    }
+
+    fn viewedNode(server: *Server, v: std.json.Value, at: *u64) void {
+        if (v != .object) return;
+        if (v.object.get("pane")) |p| {
+            if (p != .object) return;
+            const session = p.object.get("session") orelse return;
+            const host = p.object.get("host") orelse return;
+            if (session != .string or host != .string) return;
+            at.* = @max(at.*, server.viewedOf(host.string, session.string));
+        } else if (v.object.get("children")) |c| {
+            if (c == .array) for (c.array.items) |child| server.viewedNode(child, at);
+        }
+    }
+
     // ------------------------------------------------------------ palette
     //
     // The palette is a program in a terminal of its own (`teleportty
@@ -4505,6 +4738,16 @@ const Server = struct {
         out.print("shared\t{s}\n", .{if (server.ws.shared) "yes" else "no"});
         out.print("workspace\t{s}\n", .{server.ws.name});
         out.print("sessions\t{s}\n", .{cfg.session_list});
+        out.print("now\t{d}\n", .{nowUnix()});
+        {
+            // The sessions of this machine (the palette lists those that
+            // are shown nowhere, too).
+            var vi = server.viewed.iterator();
+            while (vi.next()) |e| {
+                const cut = std.mem.indexOfScalar(u8, e.key_ptr.*, '/') orelse continue;
+                if (std.mem.eql(u8, e.key_ptr.*[0..cut], hostname)) out.print("viewed\t{s}\t{d}\n", .{ e.key_ptr.*[cut + 1 ..], e.value_ptr.at });
+            }
+        }
         {
             var arena = std.heap.ArenaAllocator.init(gpa);
             defer arena.deinit();
@@ -4518,7 +4761,14 @@ const Server = struct {
             out.print("key\t{s}\t{s}\n", .{ actionText(&a_buf, b.action), keyText(&k_buf, b) });
         }
         for (server.windows.items) |w| {
-            out.print("window\topen\t{s}\t{s}\t{s}\n", .{ w.id(), w.name(), if (server.current == w) "current" else "" });
+            var w_at: u64 = 0;
+            {
+                var panes: std.ArrayList(*Pane) = .empty;
+                defer panes.deinit(gpa);
+                for (w.tabs.items) |tab| collect(tab.root, &panes);
+                for (panes.items) |pane| w_at = @max(w_at, server.viewedOf(pane.host, pane.session));
+            }
+            out.print("window\topen\t{s}\t{s}\t{s}\t{d}\n", .{ w.id(), w.name(), if (server.current == w) "current" else "", w_at });
             for (w.tabs.items, 0..) |tab, ti| {
                 var panes: std.ArrayList(*Pane) = .empty;
                 defer panes.deinit(gpa);
@@ -4535,16 +4785,17 @@ const Server = struct {
                             if (ch.* < 0x20 or ch.* == 0x7f) ch.* = ' ';
                         }
                     };
-                    out.print("pane\t{s}\t{s}\t{s}\t{s}\t{d}\t{s}\t{s}\t{s}\n", .{
+                    out.print("pane\t{s}\t{s}\t{s}\t{s}\t{d}\t{s}\t{s}\t{s}\t{d}\n", .{
                         pane.host,                         pane.session,                                                          title, w.name(), ti + 1,
                         if (pane.status.urgency() != 0) @tagName(pane.status.state) else if (pane.bell) "bell" else "", if (server.current == w and w.cur == ti and tab.focus == pane) "here" else "", w.id(),
+                        server.viewedOf(pane.host, pane.session),
                     });
                 }
             }
         }
         for (server.detached.items) |r| {
             const sm = summary(r);
-            out.print("window\tclosed\t{s}\t{s}\t{s}\n", .{ sm.id(), sm.name(), sm.sessions() });
+            out.print("window\tclosed\t{s}\t{s}\t{s}\t{d}\n", .{ sm.id(), sm.name(), sm.sessions(), server.viewedRecord(r) });
         }
     }
 
@@ -4784,6 +5035,13 @@ const Server = struct {
             out.print("]}},\n", .{});
             out.print(" \"deleted\": {{", .{});
             for (server.deleted.items, 0..) |del, i| out.print("{s}\"{s}\": {d}", .{ if (i > 0) ", " else "", del.id, del.at });
+            out.print("}},\n", .{});
+        }
+        if (server.viewed.count() > 0) {
+            out.print(" \"viewed\": {{", .{});
+            var vi = server.viewed.iterator();
+            var n: usize = 0;
+            while (vi.next()) |e| : (n += 1) out.print("{s}\"{s}\": {d}", .{ if (n > 0) ", " else "", e.key_ptr.*, e.value_ptr.at });
             out.print("}},\n", .{});
         }
         out.print(" \"windows\": [", .{});
