@@ -48,6 +48,10 @@ fn readHostname() void {
     hostname = gpa.dupe(u8, name) catch return;
 }
 
+/// The id of the window to open last after a restart (see restartNow).
+var open_last_buf: [65]u8 = undefined;
+var open_last_len: usize = 0;
+
 fn getenv(name: [*:0]const u8) ?[]const u8 {
     const v = std.c.getenv(name) orelse return null;
     return std.mem.span(v);
@@ -59,7 +63,7 @@ const btn_middle = 0x112;
 const btn_left = 0x110;
 const bar_height = 28;
 /// The button at the right end of the tab bar (opens the palette).
-const version = "0.1.12" ++ (if (@import("build_options").release) "" else "-dev");
+const version = "0.1.13" ++ (if (@import("build_options").release) "" else "-dev");
 const bar_button = 34;
 /// The "+" after the last tab, and the "x" at the right end of a tab.
 const bar_plus = 30;
@@ -264,6 +268,11 @@ pub fn main(init: std.process.Init) anyerror!void {
         // Started again by itself (after an update): as it was.
         start_list = false;
         _ = unsetenv("TELEPORTTY_RESTORE");
+        if (getenv("TELEPORTTY_RESTORE_LAST")) |id| if (idOk(id)) {
+            @memcpy(open_last_buf[0..id.len], id);
+            open_last_len = id.len;
+        };
+        _ = unsetenv("TELEPORTTY_RESTORE_LAST");
     }
     // [share] relays: handed to the relay child the way a test hands its own
     // (which, when given, comes first).
@@ -335,6 +344,9 @@ pub fn main(init: std.process.Init) anyerror!void {
     _ = unsetenv("ZMX_SESSION");
 
     try server.startIpc(socket);
+    server.openLast();
+    server.placesStart();
+    server.place_back = opt_window == null;
     try server.backend.start();
     server.shareStart();
     // The backend brought one window; the saved state may have had more.
@@ -343,6 +355,7 @@ pub fn main(init: std.process.Init) anyerror!void {
         server.createOutput();
         if (server.to_open.items.len == before) break;
     }
+    server.place_back = false;
     if (server.current == null and server.windows.items.len > 0) server.current = server.windows.items[0];
     try server.startFoot(socket);
     attachFcitx5(socket);
@@ -1150,6 +1163,8 @@ const Window = struct {
     height: i32 = 0,
     /// The outer window (Wayland backend only), and its size in the desktop's units.
     host: ?*hostscale.Surface = null,
+    /// The desktop's handle for putting the window back where it was.
+    place: ?*hostscale.Place = null,
     /// Where the tab bar shows the note about a release, in buffer pixels
     /// (both 0: not shown). A click there acts on it.
     note_x0: i32 = 0,
@@ -1240,6 +1255,7 @@ const Window = struct {
 
     fn setId(window: *Window, new: []const u8) void {
         if (!idOk(new)) return;
+        if (window.place) |p| if (window.server.host_scale) |hs| hostscale.placeRename(hs, p, new);
         @memcpy(window.id_buf[0..new.len], new);
         window.id_len = new.len;
     }
@@ -1591,6 +1607,15 @@ const Server = struct {
     detached: std.ArrayList([]u8) = .empty,
     /// Window records waiting for an output to be shown on, in order.
     to_open: std.ArrayList([]u8) = .empty,
+    /// The id of the window being opened, and the desktop's handle for it
+    /// (placeNext), until createWindow takes them.
+    next_id: [64]u8 = undefined,
+    next_id_len: usize = 0,
+    next_place: ?*hostscale.Place = null,
+    /// The windows opening now are those of the last run: each goes back to
+    /// where it was on the desktop. (A window opened by name, or later,
+    /// opens where the user is.)
+    place_back: bool = false,
     /// The list of closed windows, while it is on screen.
     chooser: ?Chooser = null,
     palette: ?Palette = null,
@@ -1895,6 +1920,75 @@ const Server = struct {
         while (it.next()) |kb| kb.device.toKeyboard().setRepeatInfo(rate, delay);
     }
 
+    /// The window that was in use goes to the end of those to open.
+    fn openLast(server: *Server) void {
+        if (open_last_len == 0) return;
+        const id = open_last_buf[0..open_last_len];
+        var buf: [64]u8 = undefined;
+        for (server.to_open.items, 0..) |record, i| {
+            if (!std.mem.eql(u8, recordId(record, &buf), id)) continue;
+            server.to_open.appendAssumeCapacity(server.to_open.orderedRemove(i));
+            break;
+        }
+        open_last_len = 0;
+    }
+
+    fn sessionPath(server: *Server, buf: []u8) ?[:0]const u8 {
+        if (server.state_path.len == 0) return null;
+        return std.fmt.bufPrintSentinel(buf, "{s}.desktop-session", .{server.state_path}, 0) catch null;
+    }
+
+    /// Open the desktop's record of where the windows were, if it keeps one
+    /// (xdg-session-management): under the name it gave last time.
+    fn placesStart(server: *Server) void {
+        const hs = server.host_scale orelse return;
+        // (the desktop's globals have not been read yet)
+        _ = hs.display.roundtrip();
+        var path_buf: [600]u8 = undefined;
+        var id_buf: [129]u8 = @splat(0);
+        var known: ?[*:0]const u8 = null;
+        if (server.sessionPath(&path_buf)) |path| {
+            const fd = std.c.open(path, .{ .ACCMODE = .RDONLY, .CLOEXEC = true });
+            if (fd >= 0) {
+                defer _ = std.c.close(fd);
+                const n = std.c.read(fd, &id_buf, id_buf.len - 1);
+                if (n > 0) {
+                    const text_id = std.mem.trim(u8, id_buf[0..@intCast(n)], " \n");
+                    id_buf[text_id.len] = 0;
+                    if (text_id.len > 0 and text_id.ptr == @as([*]u8, &id_buf)) known = @ptrCast(&id_buf);
+                }
+            }
+        }
+        hostscale.sessionStart(hs, known, onHostSession);
+    }
+
+    fn onHostSession(ctx: *anyopaque, id: []const u8) void {
+        const server: *Server = @ptrCast(@alignCast(ctx));
+        var path_buf: [600]u8 = undefined;
+        const path = server.sessionPath(&path_buf) orelse return;
+        const fd = std.c.open(path, .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true, .CLOEXEC = true }, @as(std.c.mode_t, 0o600));
+        if (fd < 0) return;
+        defer _ = std.c.close(fd);
+        _ = std.c.write(fd, id.ptr, id.len);
+    }
+
+    /// Before a window first shows: settle its id (that of the record it
+    /// will hold, or a new one) and give the desktop that name for it.
+    fn placeNext(server: *Server, wlr_output: *wlr.Output) void {
+        const known = if (!server.list_next and server.to_open.items.len > 0) recordId(server.to_open.items[0], &server.next_id) else "";
+        if (known.len > 0) {
+            server.next_id_len = known.len;
+        } else {
+            var random: [8]u8 = undefined;
+            _ = std.c.getrandom(&random, random.len, 0);
+            server.next_id_len = (std.fmt.bufPrint(&server.next_id, "{x:0>16}", .{std.mem.readInt(u64, &random, .little)}) catch unreachable).len;
+        }
+        server.next_place = null;
+        const hs = server.host_scale orelse return;
+        if (!wlr_output.isWl()) return;
+        server.next_place = hostscale.place(hs, wlr_output, @sizeOf(wlr.Output), wlr_output.wlGetSurface(), server.next_id[0..server.next_id_len], server.place_back and known.len > 0);
+    }
+
     /// Ask the backend for one more output: it arrives as a new window.
     fn createOutput(server: *Server) void {
         if (server.wl_backend) |b| {
@@ -1934,6 +2028,12 @@ const Server = struct {
         server.cursor_axis.link.remove();
         server.cursor_frame.link.remove();
 
+        // The desktop notes where each window is as it closes; one that
+        // will not come back need not be kept.
+        if (server.host_scale) |hs| for (server.windows.items) |w| if (w.place) |p| {
+            if (w.listing or w.tabs.items.len == 0) hostscale.placeDrop(hs, p, true);
+            w.place = null;
+        };
         server.backend.destroy();
         server.wl_server.destroy();
         if (server.foot_socket.len > 0) _ = std.c.unlink(server.foot_socket);
@@ -1944,6 +2044,10 @@ const Server = struct {
     /// the same workspace, with the windows that were open.
     fn reexec() void {
         _ = setenv("TELEPORTTY_RESTORE", "1", 1);
+        if (open_last_len > 0) {
+            open_last_buf[open_last_len] = 0;
+            _ = setenv("TELEPORTTY_RESTORE_LAST", @ptrCast(&open_last_buf), 1);
+        }
         if (gpa.dupeSentinel(u8, instanceName(), 0)) |inst| {
             _ = setenv("TELEPORTTY_INSTANCE", inst.ptr, 1);
         } else |_| {}
@@ -1982,7 +2086,13 @@ const Server = struct {
             );
         }
         state.setScale(server.scale);
-        if (!wlr_output.commitState(&state)) return;
+        // (the window first shows with this commit: its name goes before)
+        server.placeNext(wlr_output);
+        if (!wlr_output.commitState(&state)) {
+            if (server.next_place) |p| hostscale.placeDrop(server.host_scale.?, p, true);
+            server.next_place = null;
+            return;
+        }
 
         server.createWindow(wlr_output) catch {
             log.err("failed to set up the window", .{});
@@ -2045,10 +2155,9 @@ const Server = struct {
         try server.windows.append(gpa, window);
         server.current = window;
         window.attachHost();
-        var random: [8]u8 = undefined;
-        _ = std.c.getrandom(&random, random.len, 0);
-        var id_text: [16]u8 = undefined;
-        window.setId(std.fmt.bufPrint(&id_text, "{x:0>16}", .{std.mem.readInt(u64, &random, .little)}) catch unreachable);
+        window.setId(server.next_id[0..server.next_id_len]);
+        window.place = server.next_place;
+        server.next_place = null;
         if (server.list_next) {
             server.list_next = false;
             window.listing = true;
@@ -2488,6 +2597,9 @@ const Server = struct {
         window.request_state.link.remove();
         window.destroy.link.remove();
         if (server.leaving) return;
+        // (a window without sessions does not come back)
+        if (window.place) |p| if (server.host_scale) |hs| hostscale.placeDrop(hs, p, window.listing or window.tabs.items.len == 0);
+        window.place = null;
 
         // Its last session ended: it leaves the workspace, everywhere.
         if (window.tabs.items.len == 0 and !window.dropped) server.noteDeleted(window.id());
@@ -4281,6 +4393,17 @@ const Server = struct {
         list.append(gpa, record) catch gpa.free(record);
     }
 
+    /// The id in RECORD, copied to BUF ("" when it has none that fits).
+    fn recordId(record: []const u8, buf: *[64]u8) []const u8 {
+        const parsed = std.json.parseFromSlice(std.json.Value, gpa, record, .{ .allocate = .alloc_always }) catch return "";
+        defer parsed.deinit();
+        if (parsed.value != .object) return "";
+        const v = parsed.value.object.get("id") orelse return "";
+        if (v != .string or !idOk(v.string) or v.string.len > buf.len) return "";
+        @memcpy(buf[0..v.string.len], v.string);
+        return buf[0..v.string.len];
+    }
+
     fn recordSize(record: []const u8) [2]i32 {
         var size = [2]i32{ 1200, 760 };
         const parsed = std.json.parseFromSlice(std.json.Value, gpa, record, .{ .allocate = .alloc_always }) catch return size;
@@ -4540,6 +4663,12 @@ const Server = struct {
 
     /// Put everything away and start again, as the file that is installed now.
     fn restartNow(server: *Server) void {
+        // The window in use is opened last: the desktop shows the virtual
+        // desktop of the window that opened last.
+        if (server.current) |w| {
+            @memcpy(open_last_buf[0..w.id_len], w.id());
+            open_last_len = w.id_len;
+        }
         server.restart = true;
         server.leave();
     }
@@ -4697,6 +4826,7 @@ const Server = struct {
         if (!server.ws.has_uuid or !idOk(id) or server.isDeleted(id)) return;
         const copy = gpa.dupe(u8, id) catch return;
         server.deleted.append(gpa, .{ .id = copy, .at = nowUnix() }) catch gpa.free(copy);
+        if (server.host_scale) |hs| hostscale.placeForget(hs, id);
     }
 
     /// The layouts of the window's tabs, as they are saved: what is shared of it.

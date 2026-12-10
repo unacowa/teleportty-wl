@@ -17,6 +17,7 @@ pub fn build(b: *std.Build) void {
     scanner.addSystemProtocol("staging/fractional-scale/fractional-scale-v1.xml");
     scanner.addSystemProtocol("staging/xdg-activation/xdg-activation-v1.xml");
     scanner.addSystemProtocol("staging/ext-background-effect/ext-background-effect-v1.xml");
+    scanner.addSystemProtocol("staging/xdg-session-management/xdg-session-management-v1.xml");
     scanner.addCustomProtocol(b.path("protocol/virtual-keyboard-unstable-v1.xml"));
 
     // These versions only steer Zig code generation; wlroots decides what is served.
@@ -37,6 +38,7 @@ pub fn build(b: *std.Build) void {
     scanner.generate("wp_fractional_scale_manager_v1", 1);
     scanner.generate("xdg_activation_v1", 1);
     scanner.generate("ext_background_effect_manager_v1", 1);
+    scanner.generate("xdg_session_manager_v1", 1);
 
     const wayland = b.createModule(.{ .root_source_file = scanner.result });
     const xkbcommon = b.dependency("xkbcommon", .{}).module("xkbcommon");

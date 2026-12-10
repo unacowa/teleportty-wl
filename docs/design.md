@@ -36,7 +36,7 @@ WAYLAND_DISPLAY=wayland-N grim shot.png
 | `src/text.zig` | drawing the tab bar (fcft + pixman) |
 | `src/ime.zig` | relaying the input method (input-method-v2 ↔ text-input-v3) |
 | `src/clip.zig` | sharing clipboard and primary selection with the outside |
-| `src/hostscale.zig` | the outer desktop's scale, which window has the keyboard, the candidate popup |
+| `src/hostscale.zig` | the outer desktop's scale, which window has the keyboard, the candidate popup, the windows' places on the desktop |
 | `src/config.zig` | reading the settings file and themes in Ghostty's format |
 | `src/palette.zig` | the palette `teleportty-wl palette` (runs in a terminal; writes escape sequences itself) |
 | `src/tty.zig` | the thread that reads a terminal's output on its way, and `teleportty-wl pane` for it (takes out the program status notes) |

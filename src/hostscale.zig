@@ -36,6 +36,12 @@ pub const HostScale = struct {
     panel: ?*Panel = null,
     /// Requests for attention the desktop has not answered yet.
     asking: std.ArrayList(*Ask) = .empty,
+    /// For asking the desktop to put a window back where it was (place).
+    session_manager: ?*xdg.SessionManagerV1 = null,
+    session: ?*xdg.SessionV1 = null,
+    places: std.ArrayList(*Place) = .empty,
+    /// Called with the name the desktop gave to a new session, to be kept.
+    on_session: ?*const fn (ctx: *anyopaque, id: []const u8) void = null,
 
     /// Called when the globals have arrived (surfaces can be attached now).
     on_ready: *const fn (ctx: *anyopaque) void,
@@ -98,6 +104,8 @@ pub const HostScale = struct {
                     if (hs.wm_base) |wm| wm.setListener(*HostScale, wmBaseListener, hs);
                 } else if (std.mem.orderZ(u8, g.interface, cwl.Shm.interface.name) == .eq and hs.shm == null) {
                     hs.shm = registry.bind(g.name, cwl.Shm, 1) catch null;
+                } else if (std.mem.orderZ(u8, g.interface, xdg.SessionManagerV1.interface.name) == .eq and hs.session_manager == null) {
+                    hs.session_manager = registry.bind(g.name, xdg.SessionManagerV1, 1) catch null;
                 } else if (std.mem.orderZ(u8, g.interface, xdg.ActivationV1.interface.name) == .eq and hs.activation == null) {
                     hs.activation = registry.bind(g.name, xdg.ActivationV1, 1) catch null;
                 } else if (std.mem.orderZ(u8, g.interface, cwl.Seat.interface.name) == .eq and hs.seat == null) {
@@ -307,14 +315,14 @@ pub const Surface = struct {
 extern fn wl_proxy_get_class(proxy: *anyopaque) [*:0]const u8;
 extern fn memfd_create(name: [*:0]const u8, flags: c_uint) c_int;
 
-/// The xdg_surface wlroots made for the window of OUTPUT (a wlr_output of
-/// OUTPUT_SIZE bytes, whose wl_surface is SURFACE). A popup needs it as its
-/// parent, and wlroots has no call that hands it out, so it is read from
-/// wlroots' own record of the window: the layout of wlroots 0.20
+/// The xdg_surface and the xdg_toplevel wlroots made for the window of OUTPUT
+/// (a wlr_output of OUTPUT_SIZE bytes, whose wl_surface is SURFACE). wlroots
+/// has no call that hands them out, so they are read from wlroots' own record
+/// of the window: the layout of wlroots 0.20
 /// (backend, link, surface, own_surface, frame_callback, xdg_surface,
 /// xdg_toplevel, straight after the wlr_output). Every step is checked, and
 /// null is the answer when anything is not as expected.
-pub fn windowXdgSurface(output: *anyopaque, output_size: usize, surface: *anyopaque) ?*xdg.Surface {
+fn windowObjects(output: *anyopaque, output_size: usize, surface: *anyopaque) ?struct { *xdg.Surface, *xdg.Toplevel } {
     const at = std.mem.alignForward(usize, @intFromPtr(output) + output_size, @alignOf(usize));
     const words: [*]const usize = @ptrFromInt(at);
     if (words[3] != @intFromPtr(surface)) return null;
@@ -324,7 +332,175 @@ pub fn windowXdgSurface(output: *anyopaque, output_size: usize, surface: *anyopa
     const top: *anyopaque = @ptrFromInt(words[7]);
     if (std.mem.orderZ(u8, wl_proxy_get_class(xs), "xdg_surface") != .eq) return null;
     if (std.mem.orderZ(u8, wl_proxy_get_class(top), "xdg_toplevel") != .eq) return null;
-    return @ptrCast(xs);
+    return .{ @ptrCast(xs), @ptrCast(top) };
+}
+
+/// The parent a popup of the window needs.
+pub fn windowXdgSurface(output: *anyopaque, output_size: usize, surface: *anyopaque) ?*xdg.Surface {
+    return (windowObjects(output, output_size, surface) orelse return null)[0];
+}
+
+// ------------------------------------------------------------------ place
+//
+// Where a window is on the desktop (its virtual desktop, its position) is
+// the desktop's to know and to keep. With xdg-session-management a window is
+// given a name before it first shows, and the desktop puts a window of a
+// name it has seen back where that one was when it closed. The desktop
+// writes a window's place down when the window closes, and only while the
+// handle given here is still alive: so a handle outlives its window.
+
+/// The desktop's handle for one named window.
+pub const Place = struct {
+    top: *xdg.ToplevelSessionV1,
+    /// the window itself (wlroots' object), alive as long as the window
+    toplevel: *xdg.Toplevel,
+    /// No handle could be had again (placeRename): nothing to do any more.
+    dead: bool = false,
+    name_buf: [64]u8 = undefined,
+    name_len: usize = 0,
+    /// Its window closed: the handle goes at the next call here.
+    gone: bool = false,
+
+    fn name(p: *const Place) []const u8 {
+        return p.name_buf[0..p.name_len];
+    }
+};
+
+/// Open the session the windows are named in: the one called ID if the
+/// desktop still knows it. ON_ID is told the name of a new one. To be called
+/// once, after the desktop's globals have arrived.
+pub fn sessionStart(hs: *HostScale, id: ?[*:0]const u8, on_id: *const fn (ctx: *anyopaque, id: []const u8) void) void {
+    const manager = hs.session_manager orelse return;
+    if (hs.session != null) return;
+    hs.on_session = on_id;
+    const session = manager.getSession(.launch, id) catch return;
+    session.setListener(*HostScale, sessionListener, hs);
+    hs.session = session;
+    _ = hs.display.flush();
+}
+
+fn sessionListener(session: *xdg.SessionV1, event: xdg.SessionV1.Event, hs: *HostScale) void {
+    switch (event) {
+        .created => |e| if (hs.on_session) |f| f(hs.ctx, std.mem.span(e.session_id)),
+        .restored => {},
+        // Another program took the session: every handle is dead.
+        .replaced => {
+            for (hs.places.items) |p| {
+                p.top.destroy();
+                gpa.destroy(p);
+            }
+            hs.places.clearRetainingCapacity();
+            session.destroy();
+            hs.session = null;
+        },
+    }
+}
+
+fn placeSweep(hs: *HostScale) void {
+    var i: usize = hs.places.items.len;
+    while (i > 0) {
+        i -= 1;
+        const p = hs.places.items[i];
+        if (!p.gone) continue;
+        p.top.destroy();
+        gpa.destroy(p);
+        _ = hs.places.swapRemove(i);
+    }
+}
+
+fn placeNamed(hs: *HostScale, name: []const u8) ?*Place {
+    for (hs.places.items) |p| if (!p.gone and std.mem.eql(u8, p.name(), name)) return p;
+    return null;
+}
+
+/// Name the window of OUTPUT (see windowObjects), which has not shown yet.
+/// BACK: the desktop puts it where the window of that name last was;
+/// otherwise it opens like any new window and only its name is noted. Null
+/// when the desktop keeps no places, or the name is taken.
+pub fn place(hs: *HostScale, output: *anyopaque, output_size: usize, surface: *anyopaque, name: []const u8, back: bool) ?*Place {
+    const session = hs.session orelse return null;
+    placeSweep(hs);
+    if (name.len == 0 or name.len > 63 or placeNamed(hs, name) != null) return null;
+    const top = (windowObjects(output, output_size, surface) orelse return null)[1];
+    const p = gpa.create(Place) catch return null;
+    var z: [64]u8 = @splat(0);
+    @memcpy(z[0..name.len], name);
+    const handle = if (back) session.restoreToplevel(top, @ptrCast(&z)) else blk: {
+        session.removeToplevel(@ptrCast(&z));
+        break :blk session.addToplevel(top, @ptrCast(&z));
+    };
+    p.* = .{ .toplevel = top, .top = handle catch {
+        gpa.destroy(p);
+        return null;
+    } };
+    @memcpy(p.name_buf[0..name.len], name);
+    p.name_len = name.len;
+    hs.places.append(gpa, p) catch {};
+    return p;
+}
+
+/// The window is known by another name from now on: where it is now is
+/// what counts, not where a window of that name was. (Not with the
+/// protocol's rename: KWin 6.8 answers that with a fatal error when it
+/// still holds a place under the new name.)
+pub fn placeRename(hs: *HostScale, p: *Place, name: []const u8) void {
+    const session = hs.session orelse return;
+    placeSweep(hs);
+    if (p.dead or name.len == 0 or name.len > 63 or std.mem.eql(u8, p.name(), name) or placeNamed(hs, name) != null) return;
+    var old: [64]u8 = @splat(0);
+    @memcpy(old[0..p.name_len], p.name());
+    var z: [64]u8 = @splat(0);
+    @memcpy(z[0..name.len], name);
+    p.top.destroy();
+    session.removeToplevel(@ptrCast(&old));
+    session.removeToplevel(@ptrCast(&z));
+    @memcpy(p.name_buf[0..name.len], name);
+    p.name_len = name.len;
+    if (session.addToplevel(p.toplevel, @ptrCast(&z))) |top| {
+        p.top = top;
+    } else |_| {
+        // (no handle: the place of this window is not kept)
+        for (hs.places.items, 0..) |q, i| if (q == p) {
+            _ = hs.places.swapRemove(i);
+            break;
+        };
+        p.dead = true;
+    }
+    _ = hs.display.flush();
+}
+
+/// The window of P is closing. FOR_GOOD: it will not come back, the desktop
+/// need not keep its place.
+pub fn placeDrop(hs: *HostScale, p: *Place, for_good: bool) void {
+    placeSweep(hs);
+    if (p.dead) return gpa.destroy(p);
+    if (!for_good) {
+        p.gone = true;
+        return;
+    }
+    // Without its handle nothing is written down when the window closes.
+    for (hs.places.items, 0..) |q, i| if (q == p) {
+        _ = hs.places.swapRemove(i);
+        break;
+    };
+    p.top.destroy();
+    if (hs.session) |session| {
+        var z: [64]u8 = @splat(0);
+        @memcpy(z[0..p.name_len], p.name());
+        session.removeToplevel(@ptrCast(&z));
+    }
+    gpa.destroy(p);
+    _ = hs.display.flush();
+}
+
+/// No window of NAME will come back.
+pub fn placeForget(hs: *HostScale, name: []const u8) void {
+    const session = hs.session orelse return;
+    if (name.len == 0 or name.len > 63 or placeNamed(hs, name) != null) return;
+    var z: [64]u8 = @splat(0);
+    @memcpy(z[0..name.len], name);
+    session.removeToplevel(@ptrCast(&z));
+    _ = hs.display.flush();
 }
 
 pub const PanelRequest = struct {

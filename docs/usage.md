@@ -101,6 +101,16 @@ what it does is `teleportty-wl msg ...`.
   (Ctrl+Shift+L) or the palette. State is kept on Ctrl+Shift+Q and SIGTERM. A
   window whose sessions have all ended leaves the record. One window's format
   is the predecessor's window record (`pane` / `split` in `tabs[].layout`).
+- **Place on the desktop**: on a desktop that keeps the places of windows
+  (xdg-session-management; KDE Plasma's KWin does), the windows that come
+  back after a restart (an update, `teleportty-wl msg restart`) or at a start
+  with `[start] windows = "restore"` return to the virtual desktop and the
+  position they had, and the window that was in use opens last, so its
+  virtual desktop is the one shown. A window opened from the list or by name
+  opens where you are. The desktop notes a place when its window closes, so a
+  process that is killed leaves the places of the time before. The name of the
+  desktop's record is kept beside the state file (`main.json.desktop-session`).
+  On other desktops windows open where the desktop puts new windows.
 - **Window title**: the current terminal's title (or the session's name)
   becomes the outer window's title.
 - **Dragging dividers**: the border between panes can be dragged to change the
