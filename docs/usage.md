@@ -43,7 +43,11 @@ The magnifying glass at the right opens the palette; its key is written beside
 it where the tabs and the window's name leave room.
 
 A tab shows the name given by hand (`Rename this tab...`), else the title its
-program set, else the session's name.
+program set, else the session's name. A tab whose terminal is on another
+machine has that machine's name in a small box before it (without the user,
+its first five characters). The box is drawn by teleportty-wl, so no title a
+program sets can make or change one. In a tab too narrow for the box, the
+name is written before the title as text (`machine: title`).
 
 ## Palette
 

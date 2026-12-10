@@ -63,7 +63,7 @@ const btn_middle = 0x112;
 const btn_left = 0x110;
 const bar_height = 28;
 /// The button at the right end of the tab bar (opens the palette).
-const version = "0.1.13" ++ (if (@import("build_options").release) "" else "-dev");
+const version = "0.1.14" ++ (if (@import("build_options").release) "" else "-dev");
 const bar_button = 34;
 /// The "+" after the last tab, and the "x" at the right end of a tab.
 const bar_plus = 30;
@@ -1128,6 +1128,40 @@ const Tab = struct {
             }
         };
         return label_copy(buf, label);
+    }
+
+    /// The same without the machine's name, for where that is shown apart
+    /// (the tab bar's box).
+    fn plain(tab: *const Tab, buf: []u8) []const u8 {
+        if (tab.name_len > 0) return tab.name();
+        const pane = tab.focus orelse return "";
+        if (pane.isLocal()) return tab.text(buf);
+        var label_buf: [160]u8 = undefined;
+        const label = pane.label(&label_buf);
+        if (pane.toplevel) |t| if (t.xdg_toplevel.title) |z| {
+            const title = std.mem.span(z);
+            if (title.len > 0 and !std.mem.eql(u8, title, label)) {
+                // (ours with a note behind it: the session and the note)
+                const rest = if (std.mem.startsWith(u8, title, label)) title[pane.host.len + 1 ..] else title;
+                return label_copy(buf, rest);
+            }
+        };
+        return label_copy(buf, pane.session);
+    }
+
+    /// What the box of a tab on another machine says: the machine's name
+    /// without the user, its first five characters.
+    fn machine(tab: *const Tab) []const u8 {
+        const pane = tab.focus orelse return "";
+        if (pane.isLocal()) return "";
+        var host: []const u8 = pane.host;
+        if (std.mem.lastIndexOfScalar(u8, host, '@')) |i| host = host[i + 1 ..];
+        var end: usize = 0;
+        var count: usize = 0;
+        while (end < host.len and count < 5) : (count += 1) {
+            end += std.unicode.utf8ByteSequenceLength(host[end]) catch 1;
+        }
+        return host[0..@min(end, host.len)];
     }
 
     fn label_copy(buf: []u8, label: []const u8) []const u8 {
@@ -3217,6 +3251,23 @@ const Server = struct {
                 }
                 // (the mark itself is a node over the bar: drawMarks)
                 if (mark != .none) start += markSize(font).d + markSize(font).gap;
+                // A tab on another machine: the machine in a box of its own,
+                // which no title a program sets can draw or change.
+                const where = tab.machine();
+                if (where.len > 0) if (server.loadKeyFont()) |kf| {
+                    const tw = kf.measure(where, bw).width;
+                    const cw = tw + 2 * px(4, scale);
+                    const ch = px(16, scale);
+                    if (start + cw <= max_x) {
+                        const ground = if (active) look.tab_active else look.bar;
+                        const cy = @divTrunc(bh - ch, 2);
+                        Round.draw(canvas, start, cy, cw, ch, px(3, scale), @max(1, px(1, scale)), mix(ground, look.fg, if (active) 0.35 else 0.2), mix(ground, look.fg, if (active) 0.14 else 0.07));
+                        _ = canvas.text(kf, where, start + px(4, scale), cy, ch, start + cw, if (active) look.fg else mix(look.fg_dim, look.fg, 0.35));
+                        var plain_buf: [400]u8 = undefined;
+                        _ = canvas.text(font, tab.plain(&plain_buf), start + cw + px(6, scale), 0, bh, max_x, if (active) look.fg else look.fg_dim);
+                        continue;
+                    }
+                };
                 _ = canvas.text(font, name, start, 0, bh, max_x, if (active) look.fg else look.fg_dim);
             }
         }
