@@ -28,6 +28,9 @@ picked up on another as it was left.
 
 - **Sessions outlive windows**: close a window or quit, and open it again
   later with every pane where it was.
+- **One-time windows** (`teleportty-wl --once`) for what need not outlive
+  its window: plain terminals, no session
+  ([usage](docs/usage.md#one-time-windows)).
 - **Windows, tabs and splits** with [Ghostty's Linux keys](docs/keys.md), all
   of them changeable.
 - **Panes on other machines** over ssh, reconnecting by themselves.
@@ -70,6 +73,7 @@ release key before they replace anything. More: [docs/install.md](docs/install.m
 
 ```sh
 teleportty-wl                 # the list of your windows, or a first window
+teleportty-wl --once          # a one-time window: no session, ends when closed
 ```
 
 | Key | Action |

@@ -14,7 +14,7 @@ read. A line that cannot be used is skipped, with the reason on standard error.
 | `[theme] inactive_opacity` | how strong a pane without focus stays (0.5..1.0) |
 | `[theme] blur = true` | ask the desktop to blur what is behind the window (where it has `ext-background-effect-v1`, such as KDE Plasma 6). For terminals made translucent with `alpha` in `foot.ini`. The desktop does the blurring; no GPU is used here |
 | `[terminal] command` | what a new session runs first (also given to sessions on other machines) |
-| `[keys] "key" = "action"` | on top of the defaults; `"none"` removes. Actions: `new_tab` `close_tab` `next_tab` `previous_tab` `last_tab` `goto_tab N` `new_split right|down` `palette` `goto_split left|right|up|down` `toggle_split_zoom` `new_window` `close_window` `window_list` `rename_window` `delete_window` `move_tab` `move_tab new` `reconnect` `next_attention` `quit` |
+| `[keys] "key" = "action"` | on top of the defaults; `"none"` removes. Actions: `new_tab` `close_tab` `next_tab` `previous_tab` `last_tab` `goto_tab N` `new_split right|down` `palette` `goto_split left|right|up|down` `toggle_split_zoom` `new_window` `new_once_window` `close_window` `window_list` `rename_window` `delete_window` `move_tab` `move_tab new` `reconnect` `next_attention` `quit` |
 | `[attention] program_status = false` | do not read program status |
 | `[attention] blink = false` | the marks of the tabs do not fade in and out |
 | `[attention] callout = false` | no callout under a tab by itself (the pointer still shows it) |

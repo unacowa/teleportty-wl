@@ -13,6 +13,8 @@ teleportty-wl msg split right|down
 teleportty-wl msg focus left|right|up|down
 teleportty-wl msg zoom | quit
 teleportty-wl msg new-window [NAME] | close-window | window N   # add a window (with a name) / close / make window N the target
+teleportty-wl msg new-window --once [NAME]               # add a one-time window (no sessions; see usage)
+teleportty-wl msg quit --force | restart --force         # without asking, where one-time terminals would end
 teleportty-wl msg show-window NAME|ID                    # open that window, or bring it forward
 teleportty-wl msg list-window                            # show the list of windows in a new window (as at start)
 teleportty-wl msg windows                                # the windows (open / closed, id, name, sessions)

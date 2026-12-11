@@ -63,7 +63,7 @@ const btn_middle = 0x112;
 const btn_left = 0x110;
 const bar_height = 28;
 /// The button at the right end of the tab bar (opens the palette).
-const version = "0.1.14" ++ (if (@import("build_options").release) "" else "-dev");
+const version = "0.1.15" ++ (if (@import("build_options").release) "" else "-dev");
 const bar_button = 34;
 /// The "+" after the last tab, and the "x" at the right end of a tab.
 const bar_plus = 30;
@@ -182,6 +182,7 @@ pub fn main(init: std.process.Init) anyerror!void {
         std.debug.print(
             \\teleportty-wl                 the workspace used last: the list of its windows
             \\teleportty-wl --window NAME   open that window, without the list
+            \\teleportty-wl --once          a one-time window: a terminal with no session behind it
             \\teleportty-wl --new           start a new workspace
             \\teleportty-wl --share         share the workspace; prints its UUID
             \\teleportty-wl --open UUID     open a shared workspace by its UUID
@@ -212,6 +213,7 @@ pub fn main(init: std.process.Init) anyerror!void {
     var new_uuid: ?[36]u8 = null;
     var opt_share = false;
     var opt_window: ?[]const u8 = null;
+    var opt_once = false;
     {
         var i: usize = 1;
         while (i < argv.len) : (i += 1) {
@@ -239,11 +241,13 @@ pub fn main(init: std.process.Init) anyerror!void {
                 _ = setenv("TELEPORTTY_INSTANCE", inst, 1);
             } else if (std.mem.eql(u8, arg, "--share")) {
                 opt_share = true;
+            } else if (std.mem.eql(u8, arg, "--once")) {
+                opt_once = true;
             } else if (std.mem.eql(u8, arg, "--window") and value != null and nameOk(value.?)) {
                 i += 1;
                 opt_window = value.?;
             } else {
-                std.debug.print("usage: teleportty-wl [--open UUID|NAME | --new] [--share] [--window NAME]   (--help for the rest)\n", .{});
+                std.debug.print("usage: teleportty-wl [--open UUID|NAME | --new] [--share] [--window NAME] [--once]   (--help for the rest)\n", .{});
                 std.process.exit(2);
             }
         }
@@ -253,9 +257,9 @@ pub fn main(init: std.process.Init) anyerror!void {
     // asked for), instead of a second copy fighting over the same state.
     {
         var line_buf: [128]u8 = undefined;
-        const line: []const u8 = if (opt_share) "share" else if (opt_window) |name| (std.fmt.bufPrint(&line_buf, "show-window {s}", .{name}) catch "launch") else "launch";
+        const line: []const u8 = if (opt_once) "new-window --once" else if (opt_share) "share" else if (opt_window) |name| (std.fmt.bufPrint(&line_buf, "show-window {s}", .{name}) catch "launch") else "launch";
         if (request(ipcPath(), line)) return;
-        if (request(oldIpcPath(), if (opt_share) "share" else "new-window")) return;
+        if (!opt_once and request(oldIpcPath(), if (opt_share) "share" else "new-window")) return;
     }
     workspaces.noteCurrent();
 
@@ -288,6 +292,7 @@ pub fn main(init: std.process.Init) anyerror!void {
     }
     applyTheme();
     setupBindings();
+    setupOnce();
 
     var server: Server = undefined;
     try server.init();
@@ -327,7 +332,9 @@ pub fn main(init: std.process.Init) anyerror!void {
     }
     // The list of the workspace's windows comes first, in a window that is
     // none of them yet (when there is something to list).
-    server.list_next = start_list and server.to_open.items.len == 0 and (server.detached.items.len > 0 or server.adopt_first);
+    // (not before a one-time window: that is all such a start asks for)
+    server.list_next = !opt_once and start_list and server.to_open.items.len == 0 and (server.detached.items.len > 0 or server.adopt_first);
+    server.pending_once = opt_once;
     server.list_wait = server.list_next and server.adopt_first;
 
     var buf: [11]u8 = undefined;
@@ -356,6 +363,9 @@ pub fn main(init: std.process.Init) anyerror!void {
         if (server.to_open.items.len == before) break;
     }
     server.place_back = false;
+    // (the windows that came back took the place of the one asked for)
+    if (server.pending_once) server.createOutput();
+    server.pending_once = false;
     if (server.current == null and server.windows.items.len > 0) server.current = server.windows.items[0];
     try server.startFoot(socket);
     attachFcitx5(socket);
@@ -882,6 +892,10 @@ const Pane = struct {
     spawned: bool = false,
     /// The session was named here and does not exist yet.
     fresh: bool = false,
+    /// A terminal of a one-time window: its program runs in it directly,
+    /// there is no session behind it (`session` is `~N`, a name no session
+    /// can have, by which it is told from the other panes).
+    once: bool = false,
     /// Rang its bell while nobody was looking; until it is focused.
     bell: bool = false,
     box: wlr.Box = .{ .x = 0, .y = 0, .width = 0, .height = 0 },
@@ -892,11 +906,63 @@ const Pane = struct {
         return isLocalHost(pane.host);
     }
 
+    /// What it is called where its session's name would stand: that name,
+    /// or for a one-time terminal the program it was started with.
+    fn shown(pane: *const Pane) []const u8 {
+        if (!pane.once) return pane.session;
+        return if (pane.isLocal()) once_program else "ssh";
+    }
+
     fn label(pane: *const Pane, buf: []u8) []const u8 {
-        if (pane.isLocal()) return pane.session;
-        return std.fmt.bufPrint(buf, "{s}:{s}", .{ pane.host, pane.session }) catch pane.session;
+        if (pane.isLocal()) return pane.shown();
+        return std.fmt.bufPrint(buf, "{s}:{s}", .{ pane.host, pane.shown() }) catch pane.shown();
     }
 };
+
+/// What a one-time terminal on this machine runs when [terminal] command
+/// names nothing, and the name of what it runs (see Pane.shown).
+var once_shell: []const u8 = "/bin/sh";
+var once_program: []const u8 = "sh";
+
+fn setupOnce() void {
+    if (getenv("SHELL")) |sh| if (sh.len > 0 and sh[0] == '/') {
+        once_shell = sh;
+    };
+    const first = if (cfg.command.items.len > 0) cfg.command.items[0] else once_shell;
+    const base = std.fs.path.basename(first);
+    if (base.len > 0 and textOk(base)) once_program = base;
+}
+
+/// The name of a one-time terminal (`~N`).
+fn onceName(s: []const u8) bool {
+    if (s.len < 2 or s.len > 12 or s[0] != '~') return false;
+    for (s[1..]) |c| if (!std.ascii.isDigit(c)) return false;
+    return true;
+}
+
+/// What a one-time terminal on another machine runs: ssh, and nothing that
+/// would outlive it. $1 host, $2 the pane's title, $3 options (k: keep-alive);
+/// the words after them are what runs there instead of the login shell.
+const once_remote_script =
+    \\host=$1; label=$2; opts=$3; ssh=${TELEPORTTY_SSH:-ssh}
+    \\shift 3; cmd=
+    \\for a; do cmd="$cmd '$(printf %s "$a" | sed "s/'/'\\\\''/g")'"; done
+    \\case $opts in *k*) set -- -o ServerAliveInterval=5 -o ServerAliveCountMax=2 -o ConnectTimeout=10;; *) set --;; esac
+    \\printf '\033]2;%s\007' "$label"
+    \\if [ -n "$cmd" ]; then
+    \\  "$ssh" -t "$@" -- "$host" "PATH=\"\$HOME/.local/bin:\$HOME/bin:\$PATH\"; exec$cmd"
+    \\else
+    \\  "$ssh" -t "$@" -- "$host"
+    \\fi
+    \\st=$?
+    \\[ "$st" -eq 255 ] || exit "$st"
+    \\stty sane 2>/dev/null
+    \\printf '\033[?1049l\033[?1000l\033[?1002l\033[?1003l\033[?1006l\033[?2004l\033[?25h\033[0m'
+    \\printf '\033]2;%s (disconnected)\007' "$label"
+    \\printf '\r\n\033[33m[teleportty] no connection to %s. A one-time terminal does not come back. Enter closes\033[0m\r\n' "$host"
+    \\read -r _
+    \\exit 0
+;
 
 /// A command line of [session], for the session NAME.
 fn sessionCommand(a: std.mem.Allocator, template: []const u8, name: []const u8) ?[]const u8 {
@@ -1002,6 +1068,7 @@ fn actionText(buf: []u8, action: Action) []const u8 {
         .last_tab => "last-tab",
         .zoom => "zoom",
         .new_window => "new-window",
+        .new_once_window => "new-window --once",
         .close_window => "close-window",
         .window_list => "window-list",
         .palette => "palette",
@@ -1146,7 +1213,7 @@ const Tab = struct {
                 return label_copy(buf, rest);
             }
         };
-        return label_copy(buf, pane.session);
+        return label_copy(buf, pane.shown());
     }
 
     /// What the box of a tab on another machine says: the machine's name
@@ -1223,6 +1290,10 @@ const Window = struct {
     /// It shows the list of the workspace's windows and is none of them
     /// (yet): no tabs, nothing of it is saved or shared.
     listing: bool = false,
+    /// A one-time window: its terminals run their programs directly, with
+    /// no session behind them. Nothing of it is saved or shared (it is
+    /// `dropped` too), and what runs in it ends when it closes.
+    once: bool = false,
     /// The title last given to the desktop.
     title: [200]u8 = undefined,
     title_len: usize = 0,
@@ -1384,6 +1455,7 @@ const Action = union(enum) {
     focus: Side,
     zoom,
     new_window,
+    new_once_window,
     close_window,
     window_list,
     palette,
@@ -1529,6 +1601,7 @@ fn parseConfigAction(text_: []const u8) ?Action {
     if (eq(u8, cmd, "last_tab")) return .last_tab;
     if (eq(u8, cmd, "toggle_split_zoom")) return .zoom;
     if (eq(u8, cmd, "new_window")) return .new_window;
+    if (eq(u8, cmd, "new_once_window")) return .new_once_window;
     if (eq(u8, cmd, "quit")) return .quit;
     if (eq(u8, cmd, "close_window")) return .close_window;
     if (eq(u8, cmd, "window_list") or eq(u8, cmd, "open_window")) return .window_list;
@@ -1712,6 +1785,10 @@ const Server = struct {
     list_wait: bool = false,
     /// The window to open then instead, if it is among them.
     want_window: ?[]const u8 = null,
+    /// The next new window is a one-time window.
+    pending_once: bool = false,
+    /// The number the next one-time terminal is known by (`~N`).
+    next_once: u32 = 1,
     /// The name the next new window gets.
     pending_name: [64]u8 = undefined,
     pending_name_len: usize = 0,
@@ -2065,7 +2142,7 @@ const Server = struct {
         // The desktop notes where each window is as it closes; one that
         // will not come back need not be kept.
         if (server.host_scale) |hs| for (server.windows.items) |w| if (w.place) |p| {
-            if (w.listing or w.tabs.items.len == 0) hostscale.placeDrop(hs, p, true);
+            if (w.listing or w.once or w.tabs.items.len == 0) hostscale.placeDrop(hs, p, true);
             w.place = null;
         };
         server.backend.destroy();
@@ -2200,7 +2277,12 @@ const Server = struct {
             if (!server.list_wait) server.showList(window);
             return;
         }
-        if (server.to_open.items.len > 0) {
+        if (server.pending_once and server.to_open.items.len == 0) {
+            // (`dropped`: none of the workspace's, so neither saved nor shared)
+            server.pending_once = false;
+            window.once = true;
+            window.dropped = true;
+        } else if (server.to_open.items.len > 0) {
             const record = server.to_open.orderedRemove(0);
             defer gpa.free(record);
             if (std.json.parseFromSlice(std.json.Value, gpa, record, .{ .allocate = .alloc_always })) |parsed| {
@@ -2213,9 +2295,9 @@ const Server = struct {
         if (window.name_len == 0) server.nameAnew(window);
         if (server.moving) |tab| {
             server.moving = null;
-            server.moveTab(tab, window);
+            if (!window.once) server.moveTab(tab, window);
         }
-        if (window.tabs.items.len == 0 and server.pending_sessions.len > 0) server.tabsOf(window, server.pending_sessions);
+        if (!window.once and window.tabs.items.len == 0 and server.pending_sessions.len > 0) server.tabsOf(window, server.pending_sessions);
         server.pending_sessions = "";
         if (window.tabs.items.len == 0) {
             server.newTab(window, hostname, null) catch |err| {
@@ -2312,7 +2394,20 @@ const Server = struct {
             }
             argv.appendSlice(a, &.{ self_exe, "pane", std.fmt.allocPrint(a, "{d}", .{pane.id}) catch return }) catch return;
         }
-        if (pane.isLocal()) {
+        if (pane.once) {
+            // The program itself, with nothing between it and the terminal:
+            // it ends when the terminal goes.
+            if (pane.isLocal()) {
+                if (cfg.command.items.len > 0) {
+                    argv.appendSlice(a, cfg.command.items) catch return;
+                } else {
+                    argv.append(a, once_shell) catch return;
+                }
+            } else {
+                argv.appendSlice(a, &.{ "sh", "-c", once_remote_script, "teleportty", pane.host, pane.label(&title_buf), if (cfg.ssh_keepalive) "k" else "-" }) catch return;
+                argv.appendSlice(a, cfg.command.items) catch return;
+            }
+        } else if (pane.isLocal()) {
             // ([session] attach is a shell command line; the words of
             // [terminal] command follow it as they are, whatever is in them)
             const attach = sessionCommand(a, cfg.session_attach, pane.session) orelse return;
@@ -2471,8 +2566,12 @@ const Server = struct {
     }
 
     fn createPane(server: *Server, tab: *Tab, host: []const u8, session: ?[]const u8) !*Pane {
-        const name = if (session) |s| try gpa.dupe(u8, s) else try server.newSessionName();
+        const once = tab.window.once;
+        // (a one-time window holds no session, and no other window a one-time terminal)
+        if (once and session != null) return error.OneTimeWindow;
+        const name = if (session) |s| try gpa.dupe(u8, s) else if (once) try std.fmt.allocPrint(gpa, "~{d}", .{server.next_once}) else try server.newSessionName();
         errdefer gpa.free(name);
+        if (once) server.next_once +%= 1;
         const pane = try gpa.create(Pane);
         errdefer gpa.destroy(pane);
         const node = try gpa.create(Node);
@@ -2490,6 +2589,7 @@ const Server = struct {
             .label_buf = try tree.createSceneBuffer(null),
             .dim = try tree.createSceneRect(0, 0, &look.dim),
             .fresh = session == null,
+            .once = once,
         };
         pane.edge_r = try tree.createSceneRect(gap, 0, &look.divider.floats(1));
         pane.edge_b = try tree.createSceneRect(0, gap, &look.divider.floats(1));
@@ -2632,7 +2732,7 @@ const Server = struct {
         window.destroy.link.remove();
         if (server.leaving) return;
         // (a window without sessions does not come back)
-        if (window.place) |p| if (server.host_scale) |hs| hostscale.placeDrop(hs, p, window.listing or window.tabs.items.len == 0);
+        if (window.place) |p| if (server.host_scale) |hs| hostscale.placeDrop(hs, p, window.listing or window.once or window.tabs.items.len == 0);
         window.place = null;
 
         // Its last session ended: it leaves the workspace, everywhere.
@@ -2748,7 +2848,8 @@ const Server = struct {
         defer panes.deinit(gpa);
         collect(tab.root, &panes);
         for (panes.items) |pane| {
-            endSession(pane.host, pane.session);
+            // (a one-time terminal has no session: its program goes with it)
+            if (!pane.once) endSession(pane.host, pane.session);
             if (pane.toplevel) |t| t.xdg_toplevel.sendClose();
         }
     }
@@ -3278,14 +3379,27 @@ const Server = struct {
             const used = (if (n > 0) px(tabWidth(window.width, n), scale) * n else 0) + px(bar_plus, scale);
             const pad = px(12, scale);
             const m = font.measure(window.name(), bw);
-            const named = m.bytes == window.name_len and used + pad + m.width + pad <= right;
+            // A one-time window says so in a box before its name (and
+            // without the name, where there is room for the box alone).
+            const once_font = if (window.once) server.loadKeyFont() else null;
+            const box_w = if (once_font) |kf| kf.measure("once", bw).width + 2 * px(4, scale) else 0;
+            const box_gap = if (box_w > 0) px(6, scale) else 0;
+            const named = m.bytes == window.name_len and used + pad + box_w + box_gap + m.width + pad <= right;
+            const boxed = box_w > 0 and (named or used + pad + box_w + pad <= right);
             // The palette's button, with its key where the tabs and the
             // window's name leave room for it.
-            const name_right = @min(right, server.drawButton(window, canvas, bh, used + pad + (if (named) m.width + pad else 0)));
+            const name_right = @min(right, server.drawButton(window, canvas, bh, used + pad + (if (named) box_w + box_gap + m.width + pad else if (boxed) box_w + pad else 0)));
             var name_x = name_right;
             if (named) {
                 name_x = name_right - pad - m.width;
                 _ = canvas.text(font, window.name(), name_x, 0, bh, name_right, look.fg_dim);
+            }
+            if (boxed) {
+                const ch = px(16, scale);
+                const cy = @divTrunc(bh - ch, 2);
+                name_x = (if (named) name_x - box_gap else name_right - pad) - box_w;
+                Round.draw(canvas, name_x, cy, box_w, ch, px(3, scale), @max(1, px(1, scale)), mix(look.bar, look.accent, 0.55), mix(look.bar, look.accent, 0.14));
+                _ = canvas.text(once_font.?, "once", name_x + px(4, scale), cy, ch, name_x + box_w, look.accent);
             }
             // A newer release: a click on the note acts on it (the palette
             // has the action too).
@@ -4254,6 +4368,15 @@ const Server = struct {
             if (server.palette != null) server.closePalette();
             return server.openPalette(w, "new-window");
         }
+        if (action == .new_once_window) {
+            const w = server.current orelse return;
+            if (w.listing or !server.foot_ready) {
+                _ = server.newOnceWindow("");
+                return;
+            }
+            if (server.palette != null) server.closePalette();
+            return server.openPalette(w, "new-window --once");
+        }
         const window = server.current orelse return;
         const tab = window.currentTab();
         const n = window.tabs.items.len;
@@ -4290,7 +4413,7 @@ const Server = struct {
             .zoom => if (tab) |t| {
                 t.zoom = !t.zoom;
             },
-            .new_window => unreachable,
+            .new_window, .new_once_window => unreachable,
             .window_list => {
                 if (server.chooser != null) server.closeChooser() else server.openChooser(window);
                 return;
@@ -4323,7 +4446,8 @@ const Server = struct {
                 return;
             },
             .quit => {
-                server.leave();
+                // (one-time terminals would end with it: asked first)
+                if (!server.askFirst("quit --force")) server.leave();
                 return;
             },
         }
@@ -4695,7 +4819,7 @@ const Server = struct {
                 server.updateRun("apply");
                 for (server.windows.items) |w| server.drawBar(w);
             },
-            .installed => server.restartNow(),
+            .installed => if (!server.askFirst("restart --force")) server.restartNow(),
         }
     }
 
@@ -5316,6 +5440,7 @@ const Server = struct {
     fn adoptFirst(server: *Server) void {
         if (server.detached.items.len == 0 or server.windows.items.len != 1) return;
         const window = server.windows.items[0];
+        if (window.once) return;
         const record = server.detached.orderedRemove(0);
         defer gpa.free(record);
         const parsed = std.json.parseFromSlice(std.json.Value, gpa, record, .{ .allocate = .alloc_always }) catch return;
@@ -5383,6 +5508,7 @@ const Server = struct {
 
     /// PANE is being looked at, or was until now.
     fn noteViewed(server: *Server, pane: *Pane) void {
+        if (pane.once) return;
         var buf: [160]u8 = undefined;
         const key = viewedKey(&buf, pane.host, pane.session) orelse return;
         _ = server.viewedPut(key, nowUnix());
@@ -5395,6 +5521,7 @@ const Server = struct {
     fn viewedNow(server: *Server) void {
         const t = server.active orelse return;
         const pane = t.pane orelse return;
+        if (pane.once) return;
         var buf: [160]u8 = undefined;
         const key = viewedKey(&buf, pane.host, pane.session) orelse return;
         _ = server.viewedPut(key, nowUnix());
@@ -5674,6 +5801,7 @@ const Server = struct {
     /// A new window of the workspace, with one session on this machine.
     /// NAME may be empty ("window N").
     fn newWindow(server: *Server, name: []const u8) void {
+        server.pending_once = false;
         if (server.listingWindow()) |w| {
             server.claim(w, name);
             server.newTab(w, hostname, null) catch |err| log.err("new window: {}", .{err});
@@ -5684,6 +5812,47 @@ const Server = struct {
         server.setPendingName(name);
         server.createOutput();
         server.pending_name_len = 0;
+    }
+
+    /// A one-time window: one terminal on this machine with no session
+    /// behind it. Always a window of its own (the window of the list stays
+    /// what it is: it is for the workspace's windows).
+    fn newOnceWindow(server: *Server, name: []const u8) bool {
+        const before = server.windows.items.len;
+        server.setPendingName(name);
+        server.pending_once = true;
+        server.createOutput();
+        server.pending_once = false;
+        server.pending_name_len = 0;
+        return server.windows.items.len > before;
+    }
+
+    /// How many terminals of one-time windows there are: what a quit or a
+    /// restart would end.
+    fn onceCount(server: *Server) usize {
+        var n: usize = 0;
+        for (server.windows.items) |w| {
+            if (!w.once) continue;
+            var panes: std.ArrayList(*Pane) = .empty;
+            defer panes.deinit(gpa);
+            for (w.tabs.items) |tab| collect(tab.root, &panes);
+            n += panes.items.len;
+        }
+        return n;
+    }
+
+    /// Before a quit or a restart that would end one-time terminals: ask
+    /// (the palette, at that question). False: nothing to ask, go on.
+    fn askFirst(server: *Server, what: []const u8) bool {
+        if (server.onceCount() == 0 or !server.foot_ready) return false;
+        if (server.palette != null) server.closePalette();
+        var w = server.current orelse return false;
+        if (w.listing) w = for (server.windows.items) |x| {
+            if (x.once) break x;
+        } else return false;
+        server.raise(w);
+        server.openPalette(w, what);
+        return true;
     }
 
     /// Whether some pane of an open window is of this session.
@@ -5706,7 +5875,7 @@ const Server = struct {
     /// opened, else a new one.
     fn openOrphans(server: *Server, names: []const u8) void {
         for (server.windows.items) |w| {
-            if (w.listing or !std.mem.eql(u8, w.name(), "orphans")) continue;
+            if (w.listing or w.once or !std.mem.eql(u8, w.name(), "orphans")) continue;
             server.tabsOf(w, names);
             server.raise(w);
             server.arrange(w);
@@ -5780,6 +5949,7 @@ const Server = struct {
         out.print("workspace\t{s}\n", .{server.ws.name});
         out.print("sessions\t{s}\n", .{cfg.session_list});
         out.print("now\t{d}\n", .{nowUnix()});
+        out.print("once\t{d}\n", .{server.onceCount()});
         {
             var arena = std.heap.ArenaAllocator.init(gpa);
             defer arena.deinit();
@@ -5800,7 +5970,7 @@ const Server = struct {
                 for (w.tabs.items) |tab| collect(tab.root, &panes);
                 for (panes.items) |pane| w_at = @max(w_at, server.viewedOf(pane.host, pane.session));
             }
-            out.print("window\topen\t{s}\t{s}\t{s}\t{d}\n", .{ w.id(), w.name(), if (server.current == w) "current" else "", w_at });
+            out.print("window\topen\t{s}\t{s}\t{s}\t{d}\t{s}\n", .{ w.id(), w.name(), if (server.current == w) "current" else "", w_at, if (w.once) "once" else "" });
             for (w.tabs.items, 0..) |tab, ti| {
                 var panes: std.ArrayList(*Pane) = .empty;
                 defer panes.deinit(gpa);
@@ -5856,6 +6026,7 @@ const Server = struct {
                 }
             }
         }
+        if (!validName(session)) return false;
         const window = server.current orelse return false;
         server.newTab(window, host, session) catch return false;
         server.arrange(window);
@@ -6512,6 +6683,10 @@ const Server = struct {
             // Its sessions are ended; when the last one is gone, so is the
             // window, here and (shared) everywhere.
             const window = server.current orelse return;
+            if (window.once) {
+                window.wlr_output.destroy();
+                return out.print("ok\n", .{});
+            }
             for (window.tabs.items) |tab| server.closeTab(tab);
             return out.print("ok\n", .{});
         }
@@ -6519,6 +6694,7 @@ const Server = struct {
             const arg = std.mem.trim(u8, line[9..], " ");
             const window = server.current orelse return;
             const tab = window.currentTab() orelse return out.print("error: no tab\n", .{});
+            if (window.once) return out.print("error: a one-time terminal stays in its window\n", .{});
             if (std.mem.eql(u8, arg, "new")) {
                 if (window.tabs.items.len < 2) return out.print("error: it is the only tab of this window\n", .{});
                 server.moving = tab;
@@ -6527,6 +6703,7 @@ const Server = struct {
             }
             const n = std.fmt.parseInt(usize, arg, 10) catch 0;
             if (n == 0 or n > server.windows.items.len) return out.print("error: move-tab new|N\n", .{});
+            if (server.windows.items[n - 1].once) return out.print("error: a one-time window takes no sessions\n", .{});
             server.moveTab(tab, server.windows.items[n - 1]);
             return out.print("ok\n", .{});
         }
@@ -6534,7 +6711,7 @@ const Server = struct {
             var it = std.mem.tokenizeAny(u8, line[5..], " \t");
             const host = it.next() orelse return out.print("error: goto HOST SESSION\n", .{});
             const session = it.next() orelse return out.print("error: goto HOST SESSION\n", .{});
-            if (!hostOk(host) or !validName(session)) return out.print("error: bad name\n", .{});
+            if (!hostOk(host) or !(validName(session) or onceName(session))) return out.print("error: bad name\n", .{});
             return out.print("{s}\n", .{if (server.goTo(host, session)) "ok" else "error: failed"});
         }
         if (std.mem.startsWith(u8, line, "open ")) {
@@ -6544,6 +6721,7 @@ const Server = struct {
             const session = it.next();
             if (!hostOk(host) or (session != null and !validName(session.?))) return out.print("error: bad name\n", .{});
             const window = server.current orelse return;
+            if (window.once and session != null) return out.print("error: a one-time window takes no sessions\n", .{});
             server.newTab(window, host, session) catch return out.print("error: failed\n", .{});
             server.arrange(window);
             return out.print("ok\n", .{});
@@ -6594,7 +6772,7 @@ const Server = struct {
         if (std.mem.eql(u8, line, "windows")) {
             server.orderFill();
             for (server.windows.items) |w| {
-                if (w.listing) out.print("list\n", .{}) else out.print("open\t{s}\t{s}\n", .{ w.id(), w.name() });
+                if (w.listing) out.print("list\n", .{}) else if (w.once) out.print("once\t{s}\t{s}\n", .{ w.id(), w.name() }) else out.print("open\t{s}\t{s}\n", .{ w.id(), w.name() });
             }
             for (server.detached.items) |r| {
                 const sm = summary(r);
@@ -6616,9 +6794,17 @@ const Server = struct {
             server.updateRun(if (line[7] == 'a') "apply" else "check");
             return out.print("ok\n", .{});
         }
-        if (std.mem.eql(u8, line, "restart")) {
+        if (std.mem.eql(u8, line, "restart") or std.mem.eql(u8, line, "restart --force")) {
+            if (line.len == 7 and server.askFirst("restart --force")) return out.print("asked: {d} one-time terminal(s) would end (restart --force does not ask)\n", .{server.onceCount()});
             out.print("ok\n", .{});
             return server.restartNow();
+        }
+        if (std.mem.eql(u8, line, "quit --force")) {
+            out.print("ok\n", .{});
+            return server.leave();
+        }
+        if (std.mem.eql(u8, line, "quit") and server.onceCount() > 0) {
+            if (server.askFirst("quit --force")) return out.print("asked: {d} one-time terminal(s) would end (quit --force does not ask)\n", .{server.onceCount()});
         }
         if (std.mem.eql(u8, line, "launch") or std.mem.eql(u8, line, "list-window")) {
             // Started again while it runs: as a start, in a window more.
@@ -6638,8 +6824,11 @@ const Server = struct {
             return out.print("{s}\n", .{if (came) "ok" else "error: no window came"});
         }
         if (std.mem.eql(u8, line, "new-window") or std.mem.startsWith(u8, line, "new-window ")) {
-            const name = std.mem.trim(u8, line[10..], " ");
+            var name = std.mem.trim(u8, line[10..], " ");
+            const once = std.mem.eql(u8, name, "--once") or std.mem.startsWith(u8, name, "--once ");
+            if (once) name = std.mem.trim(u8, name[6..], " ");
             if (name.len > 0 and !nameOk(name)) return out.print("error: a name is 1 to 64 bytes, without control characters, \" or \\\n", .{});
+            if (once) return out.print("{s}\n", .{if (server.newOnceWindow(name)) "ok" else "error: no window came"});
             server.newWindow(name);
             return out.print("ok\n", .{});
         }
@@ -6717,6 +6906,7 @@ const Server = struct {
             const up = std.mem.eql(u8, arg, "up");
             if (!up and !std.mem.eql(u8, arg, "down")) return out.print("error: move-window up|down\n", .{});
             const window = server.current orelse return;
+            if (window.once) return out.print("error: a one-time window is not in the list\n", .{});
             server.orderFill();
             const i = server.orderOf(window.id());
             const n = server.order.items.len;
@@ -6781,7 +6971,7 @@ const Server = struct {
         out.print("{{\"current_window\":{d},\"detached\":{d},\"windows\":[", .{ cur + 1, server.detached.items.len });
         for (server.windows.items, 0..) |window, wi| {
             if (wi > 0) out.print(",", .{});
-            out.print("{{\"width\":{d},\"height\":{d},\"current\":{d},\"tabs\":[", .{ window.width, window.height, window.cur });
+            out.print("{{\"width\":{d},\"height\":{d},\"current\":{d},\"once\":{},\"tabs\":[", .{ window.width, window.height, window.cur, window.once });
             for (window.tabs.items, 0..) |tab, i| {
                 if (i > 0) out.print(",", .{});
                 out.print("{{\"zoom\":{},\"name\":\"{s}\",\"layout\":", .{ tab.zoom, tab.name() });

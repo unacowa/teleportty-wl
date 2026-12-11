@@ -177,6 +177,20 @@ fn sshHosts() void {
 /// a new one, and nothing else.
 var list_mode = false;
 var update_item: ?Item = null;
+/// How many one-time terminals there are: a quit or a restart ends them,
+/// so both are asked about first.
+var n_once: usize = 0;
+
+fn onceQuestion(what: []const u8) []const u8 {
+    return fmt("{s} and end {d} one-time terminal{s}? (sessions keep running)", .{ what, n_once, if (n_once == 1) "" else "s" });
+}
+
+/// What a pane is called: its session, or for a one-time terminal (`~N`)
+/// what its terminal shows.
+fn paneName(session: []const u8, title: []const u8) []const u8 {
+    if (session.len == 0 or session[0] != '~') return session;
+    return if (title.len > 0) title else "one-time terminal";
+}
 /// What lists the sessions of this machine ([session] list).
 var list_cmd: []const u8 = "";
 
@@ -212,7 +226,7 @@ fn load() bool {
     const data = ask("palette-data") orelse return false;
 
     const Pane = struct { host: []const u8, session: []const u8, title: []const u8, window: []const u8, tab: []const u8, waiting: bool, here: bool, window_id: []const u8, at: u64, msg: []const u8 };
-    const Window = struct { open: bool, id: []const u8, name: []const u8, rest: []const u8, n: usize, at: u64 };
+    const Window = struct { open: bool, id: []const u8, name: []const u8, rest: []const u8, n: usize, at: u64, once: bool };
     var panes: std.ArrayList(Pane) = .empty;
     var windows: std.ArrayList(Window) = .empty;
     var n_open: usize = 0;
@@ -248,6 +262,8 @@ fn load() bool {
             list_cmd = f[1];
         } else if (eq(u8, f[0], "now")) {
             now_unix = number(f[1]);
+        } else if (eq(u8, f[0], "once")) {
+            n_once = @intCast(number(f[1]));
         } else if (eq(u8, f[0], "workspace")) {
             workspace = f[1];
         } else if (eq(u8, f[0], "key")) {
@@ -257,15 +273,26 @@ fn load() bool {
         } else if (eq(u8, f[0], "window")) {
             const open = eq(u8, f[1], "open");
             if (open) n_open += 1;
-            windows.append(arena, .{ .open = open, .id = f[2], .name = f[3], .rest = f[4], .n = n_open, .at = number(f[5]) }) catch {};
+            windows.append(arena, .{ .open = open, .id = f[2], .name = f[3], .rest = f[4], .n = n_open, .at = number(f[5]), .once = eq(u8, f[6], "once") }) catch {};
         }
     }
 
+    // (asked first where one-time terminals would end; `--force` is the
+    // command that does not ask)
+    if (n_once > 0) if (update_item) |*u| if (std.mem.eql(u8, u.cmd, "restart")) {
+        u.detail = "sessions keep running; one-time terminals end";
+        u.hint = keys.get("restart") orelse "";
+        u.cmd = "restart --force";
+        u.confirm = onceQuestion("Restart");
+    };
+
     var here_name: []const u8 = "";
     var here_sessions: usize = 0;
+    var here_once = false;
     for (windows.items) |w| {
         if (!w.open or w.rest.len == 0) continue;
         here_name = w.name;
+        here_once = w.once;
         for (panes.items) |p| {
             if (std.mem.eql(u8, p.window_id, w.id)) here_sessions += 1;
         }
@@ -313,7 +340,7 @@ fn load() bool {
     var orphans_own = n_orphans > 0;
     const takes = struct {
         fn f(w: Window, some: bool) bool {
-            return some and std.mem.eql(u8, w.name, "orphans");
+            return some and !w.once and std.mem.eql(u8, w.name, "orphans");
         }
     }.f;
 
@@ -357,26 +384,33 @@ fn load() bool {
     add(.{ .kind = .action, .title = "Split right", .cmd = "split right" });
     add(.{ .kind = .action, .title = "Split down", .cmd = "split down" });
     add(.{ .kind = .action, .title = "Zoom pane", .detail = "on / off", .alias = "maximize unzoom", .cmd = "zoom" });
-    add(.{ .kind = .action, .title = "Close tab", .detail = "ends its sessions", .cmd = "close-tab" });
+    add(.{ .kind = .action, .title = "Close tab", .detail = if (here_once) "ends what runs in it" else "ends its sessions", .cmd = "close-tab" });
     add(.{ .kind = .action, .title = "New window...", .cmd = "new-window", .ask = "Name of the new window (empty: window N)", .ask_empty = true });
+    add(.{ .kind = .action, .title = "New one-time window...", .detail = "no session behind it: what runs in it ends when it closes", .alias = "once temporary", .cmd = "new-window --once", .ask = "Name of the one-time window (empty: window N)", .ask_empty = true });
     add(.{ .kind = .action, .title = "Rename this window...", .cmd = "rename-window", .ask = "New name" });
     add(.{ .kind = .action, .title = "Rename this tab...", .cmd = "rename-tab", .ask = "Name of the tab (empty: what its terminal shows)", .ask_empty = true });
-    add(.{ .kind = .action, .title = "Move tab to new window", .cmd = "move-tab new" });
-    for (windows.items) |w| {
-        if (!w.open or w.rest.len > 0) continue;
-        add(.{ .kind = .action, .title = fmt("Move tab to window {s}", .{w.name}), .cmd = fmt("move-tab {d}", .{w.n}) });
+    if (here_once) {
+        // A one-time window: its terminals stay in it, it is in no list,
+        // and closing it is what ends them.
+        add(.{ .kind = .action, .title = "Close this window", .detail = "one-time: ends what runs in it", .cmd = "close-window" });
+    } else {
+        add(.{ .kind = .action, .title = "Move tab to new window", .cmd = "move-tab new" });
+        for (windows.items) |w| {
+            if (!w.open or w.rest.len > 0 or w.once) continue;
+            add(.{ .kind = .action, .title = fmt("Move tab to window {s}", .{w.name}), .cmd = fmt("move-tab {d}", .{w.n}) });
+        }
+        add(.{ .kind = .action, .title = "Move this window up in the list", .alias = "order reorder", .cmd = "move-window up" });
+        add(.{ .kind = .action, .title = "Move this window down in the list", .alias = "order reorder", .cmd = "move-window down" });
+        add(.{ .kind = .action, .title = "Close this window", .detail = "sessions keep running", .cmd = "close-window" });
+        add(.{
+            .kind = .action,
+            .title = "Delete this window...",
+            .detail = "ends its sessions",
+            .alias = "remove",
+            .cmd = "delete-window",
+            .confirm = fmt("Delete \"{s}\" and end its {d} session{s}?", .{ here_name, here_sessions, if (here_sessions == 1) "" else "s" }),
+        });
     }
-    add(.{ .kind = .action, .title = "Move this window up in the list", .alias = "order reorder", .cmd = "move-window up" });
-    add(.{ .kind = .action, .title = "Move this window down in the list", .alias = "order reorder", .cmd = "move-window down" });
-    add(.{ .kind = .action, .title = "Close this window", .detail = "sessions keep running", .cmd = "close-window" });
-    add(.{
-        .kind = .action,
-        .title = "Delete this window...",
-        .detail = "ends its sessions",
-        .alias = "remove",
-        .cmd = "delete-window",
-        .confirm = fmt("Delete \"{s}\" and end its {d} session{s}?", .{ here_name, here_sessions, if (here_sessions == 1) "" else "s" }),
-    });
     add(.{ .kind = .action, .title = "Rename workspace...", .detail = workspace, .cmd = "rename-workspace", .ask = "Workspace name" });
     if (shared) {
         add(.{ .kind = .action, .title = "Copy workspace UUID", .detail = "to open it on another machine", .alias = "share sharing", .cmd = "share", .show = true });
@@ -384,7 +418,11 @@ fn load() bool {
     } else {
         add(.{ .kind = .action, .title = "Share this workspace", .detail = "layout goes to the relays, encrypted", .alias = "sharing uuid", .cmd = "share", .show = true });
     }
-    add(.{ .kind = .action, .title = "Quit teleportty-wl", .detail = "sessions keep running", .alias = "exit", .cmd = "quit" });
+    if (n_once > 0) {
+        add(.{ .kind = .action, .title = "Quit teleportty-wl", .detail = "sessions keep running; one-time terminals end", .alias = "exit", .hint = keys.get("quit") orelse "", .cmd = "quit --force", .confirm = onceQuestion("Quit") });
+    } else {
+        add(.{ .kind = .action, .title = "Quit teleportty-wl", .detail = "sessions keep running", .alias = "exit", .cmd = "quit" });
+    }
 
     // The sessions that rang the bell and wait.
     for (panes.items) |p| {
@@ -395,9 +433,9 @@ fn load() bool {
         });
         add(.{
             .kind = .pane,
-            .title = p.session,
+            .title = paneName(p.session, p.title),
             // (what the program says it waits for comes first)
-            .detail = if (p.msg.len > 0) fmt("{s} · {s}", .{ p.msg, where }) else if (p.title.len > 0 and !std.mem.eql(u8, p.title, p.session)) fmt("{s} · {s}", .{ p.title, where }) else where,
+            .detail = if (p.msg.len > 0) fmt("{s} · {s}", .{ p.msg, where }) else if (p.title.len > 0 and !std.mem.eql(u8, p.title, paneName(p.session, p.title))) fmt("{s} · {s}", .{ p.title, where }) else where,
             .alias = p.host,
             .hint = ago(p.at),
             .cmd = fmt("goto {s} {s}", .{ p.host, p.session }),
@@ -427,14 +465,14 @@ fn load() bool {
                 if (!std.mem.eql(u8, p.window_id, w.id)) continue;
                 if (held.items.len > 0) held.appendSlice(arena, ", ") catch {};
                 if (!std.mem.eql(u8, p.host, hostname)) held.print(arena, "{s}:", .{p.host}) catch {};
-                held.appendSlice(arena, p.session) catch {};
+                held.appendSlice(arena, paneName(p.session, p.title)) catch {};
             }
             const t = takes(w, orphans_own);
             if (t) orphans_own = false;
             add(.{
                 .kind = .window,
                 .title = w.name,
-                .detail = fmt("go to window · {s}{s}{s}", .{ held.items, if (t) " · + " else "", if (t) orphans_text else "" }),
+                .detail = fmt("go to {s}window · {s}{s}{s}", .{ if (w.once) "one-time " else "", held.items, if (t) " · + " else "", if (t) orphans_text else "" }),
                 .hint = ago(w.at),
                 .cmd = if (t) orphans_cmd else fmt("window {d}", .{w.n}),
             });
@@ -1113,6 +1151,9 @@ pub fn main(path: []const u8, start: []const u8) noreturn {
                 asking = it;
                 break;
             }
+        } else if (n_once > 0 and std.mem.eql(u8, start, "restart --force")) {
+            // (a restart asked for from outside, with no update behind it)
+            asking = .{ .kind = .action, .title = "Restart teleportty-wl", .cmd = start, .confirm = onceQuestion("Restart") };
         }
     }
     while (true) {

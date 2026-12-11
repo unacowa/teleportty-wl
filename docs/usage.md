@@ -5,6 +5,7 @@
 ```sh
 teleportty-wl                 # the workspace used last: the list of its windows
 teleportty-wl --window NAME   # open that window without the list
+teleportty-wl --once          # a one-time window: a terminal with no session behind it
 teleportty-wl --new           # start a new workspace
 teleportty-wl --share         # make the workspace shared; prints the UUID
 teleportty-wl --open UUID     # open a shared workspace by its UUID
@@ -34,6 +35,42 @@ teleportty-wl --list          # the workspaces of this machine, and their window
   place). The NAME of `--open NAME` may be the name at the left of `--list`,
   the start of the UUID, or the name given to the workspace. Different
   workspaces can run at the same time.
+
+## One-time windows
+
+A one-time window is for work that need not outlive its window. Its terminals
+run the shell (or `[terminal] command`) directly, with no session behind
+them: the session tool is not used.
+
+```sh
+teleportty-wl --once                       # one more window, in the workspace that runs
+teleportty-wl msg new-window --once [NAME]
+```
+
+The palette has `New one-time window...`; a key can be given to the action
+`new_once_window`. Started while nothing runs, `--once` shows no list: only
+that window (with `[start] windows = "restore"`, the windows of last time
+come back beside it).
+
+- **Tabs and splits** of a one-time window are one-time too. On another
+  machine (choose the machine in the palette) it is a plain `ssh` to it:
+  nothing reconnects, and when the connection is gone, so is what ran there.
+- **Nothing of it is kept**: not in the state file, not among the closed
+  windows, not shared, no last-viewed time, no place on the desktop. While it
+  is open it is among the palette's windows, and `msg windows` lists it as
+  `once`.
+- **Closing ends it**: closing a tab or the window ends what runs in it,
+  without a question.
+- **Quit and restart ask first** while one-time terminals are open (`Quit and
+  end 2 one-time terminals?`): these otherwise end nothing, and here they
+  would. `msg quit --force` and `msg restart --force` do not ask; a SIGTERM
+  cannot.
+- **Apart from sessions**: a tab moves neither out of a one-time window nor
+  into one, and `msg open HOST SESSION` in one is refused.
+- **How to tell**: the tab bar has `once` in a box before the window's name,
+  drawn by teleportty-wl. A tab is called after what its terminal shows, else
+  after the program (`zsh`, `ssh`). Program status (marks, callouts, going to
+  the next pane that calls) works as in any pane.
 
 ## Tab bar
 
