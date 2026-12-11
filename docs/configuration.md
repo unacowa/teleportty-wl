@@ -11,6 +11,7 @@ read. A line that cannot be used is skipped, with the reason on standard error.
 | `[ui.font] family / size` | the text of the tab bar and of the panes' lines |
 | `[theme] name` | a theme in Ghostty's format; an absolute path names the file (`~/.config/teleportty/themes`, `~/.config/ghostty/themes`, `$XDG_DATA_DIRS/ghostty/themes`). Used for the tab bar, the panes' lines, the dividers and the palette (not for the terminals) |
 | `[theme] background / foreground / accent` | override the theme. The tab bar's colours are made from these |
+| `[theme] once = "#rrggbb"` | the colour mixed into the tab bar of a [one-time window](usage.md#one-time-windows); without it the theme's magenta (palette 5, else 13) |
 | `[theme] inactive_opacity` | how strong a pane without focus stays (0.5..1.0) |
 | `[theme] blur = true` | ask the desktop to blur what is behind the window (where it has `ext-background-effect-v1`, such as KDE Plasma 6). For terminals made translucent with `alpha` in `foot.ini`. The desktop does the blurring; no GPU is used here |
 | `[terminal] command` | what a new session runs first (also given to sessions on other machines) |

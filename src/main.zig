@@ -63,7 +63,7 @@ const btn_middle = 0x112;
 const btn_left = 0x110;
 const bar_height = 28;
 /// The button at the right end of the tab bar (opens the palette).
-const version = "0.1.15" ++ (if (@import("build_options").release) "" else "-dev");
+const version = "0.1.16" ++ (if (@import("build_options").release) "" else "-dev");
 const bar_button = 34;
 /// The "+" after the last tab, and the "x" at the right end of a tab.
 const bar_plus = 30;
@@ -87,6 +87,14 @@ const Look = struct {
     fg_dim: Rgb = Rgb.hex(0x8b8d93),
     divider: Rgb = Rgb.hex(0x3a3c42),
     accent: Rgb = Rgb.hex(0x6ea8fe),
+    /// The colour of one-time windows, and their tab bar and its active
+    /// tab: the usual ones with that colour mixed in.
+    once: Rgb = Rgb.hex(0xb48ead),
+    bar_once: Rgb = Rgb.hex(0x45384a),
+    tab_once: Rgb = Rgb.hex(0x3c3442),
+    /// The dim text on that bar (as far from its ground as the usual is
+    /// from the usual bar).
+    dim_once: Rgb = Rgb.hex(0x9d95a3),
     /// The mark on a tab whose terminal rang its bell.
     bell: Rgb = Rgb.hex(0xe5c07b),
     /// A program that failed.
@@ -116,9 +124,16 @@ fn applyTheme() void {
     const th = cfg.theme;
     const bg = th.background orelse Rgb.hex(0x16171a);
     const fg = th.foreground orelse Rgb.hex(0xe4e5e7);
+    // (magenta: the one colour of a theme the bar uses for nothing else)
+    const once = th.once orelse th.palette[5] orelse th.palette[13] orelse Rgb.hex(0xb48ead);
+    const tab_active = if (th.background != null) bg else mix(bg, fg, 0.10);
     look = .{
+        .once = once,
+        .bar_once = mix(mix(bg, Rgb.hex(0x000000), 0.22), once, 0.30),
+        .tab_once = mix(tab_active, once, 0.13),
+        .dim_once = mix(mix(mix(bg, Rgb.hex(0x000000), 0.22), once, 0.30), fg, 0.62),
         .bar = mix(bg, Rgb.hex(0x000000), 0.22),
-        .tab_active = if (th.background != null) bg else mix(bg, fg, 0.10),
+        .tab_active = tab_active,
         .fg = fg,
         .fg_dim = mix(bg, fg, 0.55),
         .divider = mix(bg, fg, 0.18),
@@ -1308,6 +1323,19 @@ const Window = struct {
     frame: wl.Listener(*wlr.Output) = .init(handleFrame),
     request_state: wl.Listener(*wlr.Output.event.RequestState) = .init(handleRequestState),
     destroy: wl.Listener(*wlr.Output) = .init(handleDestroy),
+
+    /// The ground of its tab bar, and of the tab shown.
+    fn barColour(window: *const Window) Rgb {
+        return if (window.once) look.bar_once else look.bar;
+    }
+
+    fn dimColour(window: *const Window) Rgb {
+        return if (window.once) look.dim_once else look.fg_dim;
+    }
+
+    fn tabColour(window: *const Window) Rgb {
+        return if (window.once) look.tab_once else look.tab_active;
+    }
 
     fn currentTab(window: *Window) ?*Tab {
         if (window.tabs.items.len == 0) return null;
@@ -3177,9 +3205,9 @@ const Server = struct {
         const bw = px(window.width, scale);
         const open = if (server.palette) |p| p.window == window else false;
         const lit = open or server.hover_button == window;
-        const face = mix(look.bar, look.fg, if (open) 0.12 else if (lit) 0.08 else 0.04);
-        const edge = mix(look.bar, look.fg, if (lit) 0.2 else 0.13);
-        const ink = if (lit) look.fg else look.fg_dim;
+        const face = mix(window.barColour(), look.fg, if (open) 0.12 else if (lit) 0.08 else 0.04);
+        const edge = mix(window.barColour(), look.fg, if (lit) 0.2 else 0.13);
+        const ink = if (lit) look.fg else window.dimColour();
         const line = @max(1, px(1, scale));
         const h = px(20, scale);
         const y = @divTrunc(bh - h, 2);
@@ -3240,9 +3268,9 @@ const Server = struct {
             const cy = @divTrunc(bh - ch, 2);
             var cx = x + px(8, scale) + d + px(6, scale);
             for (caps[0..n], widths[0..n]) |cap, cw| {
-                Round.draw(canvas, cx, cy, cw, ch, px(3, scale), line, mix(look.bar, look.fg, if (lit) 0.35 else 0.2), mix(look.bar, look.fg, if (lit) 0.14 else 0.07));
+                Round.draw(canvas, cx, cy, cw, ch, px(3, scale), line, mix(window.barColour(), look.fg, if (lit) 0.35 else 0.2), mix(window.barColour(), look.fg, if (lit) 0.14 else 0.07));
                 const tw = kf.measure(cap, bw).width;
-                _ = canvas.text(kf, cap, cx + @divTrunc(cw - tw, 2), cy, ch, cx + cw, if (lit) look.fg else mix(look.fg_dim, look.fg, 0.35));
+                _ = canvas.text(kf, cap, cx + @divTrunc(cw - tw, 2), cy, ch, cx + cw, if (lit) look.fg else mix(window.dimColour(), look.fg, 0.35));
                 cx += cw + cap_gap;
             }
         }
@@ -3313,7 +3341,7 @@ const Server = struct {
         const bh = px(bar_height, scale);
         const canvas = text.Canvas.create(bw, bh) catch return;
         defer canvas.drop();
-        canvas.fill(0, 0, bw, bh, look.bar);
+        canvas.fill(0, 0, bw, bh, window.barColour());
 
         const n: i32 = @intCast(window.tabs.items.len);
         if (n > 0) {
@@ -3324,7 +3352,7 @@ const Server = struct {
                 const x0 = tab_w * @as(i32, @intCast(i));
                 const active = i == window.cur;
                 if (active) {
-                    canvas.fill(x0, 0, tab_w, bh, look.tab_active);
+                    canvas.fill(x0, 0, tab_w, bh, window.tabColour());
                     canvas.fill(x0, bh - px(2, scale), tab_w, px(2, scale), look.accent);
                 }
                 const font = server.font orelse continue;
@@ -3340,8 +3368,8 @@ const Server = struct {
                     const cy = @divTrunc(bh - len, 2);
                     var k: i32 = 0;
                     while (k + t <= len) : (k += 1) {
-                        canvas.fill(cx + k, cy + k, t, t, if (active) look.fg else look.fg_dim);
-                        canvas.fill(cx + len - t - k, cy + k, t, t, if (active) look.fg else look.fg_dim);
+                        canvas.fill(cx + k, cy + k, t, t, if (active) look.fg else window.dimColour());
+                        canvas.fill(cx + len - t - k, cy + k, t, t, if (active) look.fg else window.dimColour());
                     }
                 }
                 var start = x0 + pad;
@@ -3360,16 +3388,16 @@ const Server = struct {
                     const cw = tw + 2 * px(4, scale);
                     const ch = px(16, scale);
                     if (start + cw <= max_x) {
-                        const ground = if (active) look.tab_active else look.bar;
+                        const ground = if (active) window.tabColour() else window.barColour();
                         const cy = @divTrunc(bh - ch, 2);
                         Round.draw(canvas, start, cy, cw, ch, px(3, scale), @max(1, px(1, scale)), mix(ground, look.fg, if (active) 0.35 else 0.2), mix(ground, look.fg, if (active) 0.14 else 0.07));
-                        _ = canvas.text(kf, where, start + px(4, scale), cy, ch, start + cw, if (active) look.fg else mix(look.fg_dim, look.fg, 0.35));
+                        _ = canvas.text(kf, where, start + px(4, scale), cy, ch, start + cw, if (active) look.fg else mix(window.dimColour(), look.fg, 0.35));
                         var plain_buf: [400]u8 = undefined;
-                        _ = canvas.text(font, tab.plain(&plain_buf), start + cw + px(6, scale), 0, bh, max_x, if (active) look.fg else look.fg_dim);
+                        _ = canvas.text(font, tab.plain(&plain_buf), start + cw + px(6, scale), 0, bh, max_x, if (active) look.fg else window.dimColour());
                         continue;
                     }
                 };
-                _ = canvas.text(font, name, start, 0, bh, max_x, if (active) look.fg else look.fg_dim);
+                _ = canvas.text(font, name, start, 0, bh, max_x, if (active) look.fg else window.dimColour());
             }
         }
 
@@ -3392,14 +3420,14 @@ const Server = struct {
             var name_x = name_right;
             if (named) {
                 name_x = name_right - pad - m.width;
-                _ = canvas.text(font, window.name(), name_x, 0, bh, name_right, look.fg_dim);
+                _ = canvas.text(font, window.name(), name_x, 0, bh, name_right, window.dimColour());
             }
             if (boxed) {
                 const ch = px(16, scale);
                 const cy = @divTrunc(bh - ch, 2);
                 name_x = (if (named) name_x - box_gap else name_right - pad) - box_w;
-                Round.draw(canvas, name_x, cy, box_w, ch, px(3, scale), @max(1, px(1, scale)), mix(look.bar, look.accent, 0.55), mix(look.bar, look.accent, 0.14));
-                _ = canvas.text(once_font.?, "once", name_x + px(4, scale), cy, ch, name_x + box_w, look.accent);
+                Round.draw(canvas, name_x, cy, box_w, ch, px(3, scale), @max(1, px(1, scale)), mix(look.bar_once, look.fg, 0.4), mix(look.bar_once, look.fg, 0.12));
+                _ = canvas.text(once_font.?, "once", name_x + px(4, scale), cy, ch, name_x + box_w, look.fg);
             }
             // A newer release: a click on the note acts on it (the palette
             // has the action too).
@@ -3421,8 +3449,8 @@ const Server = struct {
             const t = @max(1, px(1, scale));
             const cx = x0 + @divTrunc(px(bar_plus, scale) - len, 2);
             const cy = @divTrunc(bh - len, 2);
-            canvas.fill(cx, cy + @divTrunc(len - t, 2), len, t, look.fg_dim);
-            canvas.fill(cx + @divTrunc(len - t, 2), cy, t, len, look.fg_dim);
+            canvas.fill(cx, cy + @divTrunc(len - t, 2), len, t, window.dimColour());
+            canvas.fill(cx + @divTrunc(len - t, 2), cy, t, len, window.dimColour());
         }
         if (server.font == null) _ = server.drawButton(window, canvas, bh, bw);
 

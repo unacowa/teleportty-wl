@@ -12,6 +12,8 @@ pub const Theme = struct {
     background: ?Rgb = null,
     foreground: ?Rgb = null,
     accent: ?Rgb = null,
+    /// The colour of one-time windows ([theme] once; no theme file names one).
+    once: ?Rgb = null,
     cursor: ?Rgb = null,
     cursor_text: ?Rgb = null,
     selection_bg: ?Rgb = null,
@@ -228,7 +230,7 @@ pub fn load() Config {
                     // (of the earlier teleportty; here it is alpha in foot.ini)
                 } else if (value == .string) {
                     const c = parseHex(value.string) orelse break :blk false;
-                    if (eql(u8, key, "background")) own.background = c else if (eql(u8, key, "foreground")) own.foreground = c else if (eql(u8, key, "accent")) own.accent = c else break :blk false;
+                    if (eql(u8, key, "background")) own.background = c else if (eql(u8, key, "foreground")) own.foreground = c else if (eql(u8, key, "accent")) own.accent = c else if (eql(u8, key, "once")) own.once = c else break :blk false;
                 } else break :blk false;
             } else if (eql(u8, section, "ui")) {
                 if (eql(u8, key, "scale") and value == .number and value.number >= 0.5 and value.number <= 4) cfg.scale = @floatCast(value.number);
@@ -284,6 +286,7 @@ pub fn load() Config {
     if (own.background) |c| cfg.theme.background = c;
     if (own.foreground) |c| cfg.theme.foreground = c;
     if (own.accent) |c| cfg.theme.accent = c;
+    if (own.once) |c| cfg.theme.once = c;
     return cfg;
 }
 

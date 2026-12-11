@@ -67,8 +67,9 @@ come back beside it).
   cannot.
 - **Apart from sessions**: a tab moves neither out of a one-time window nor
   into one, and `msg open HOST SESSION` in one is refused.
-- **How to tell**: the tab bar has `once` in a box before the window's name,
-  drawn by teleportty-wl. A tab is called after what its terminal shows, else
+- **How to tell**: the tab bar is tinted (the theme's magenta mixed into its
+  usual colours; `[theme] once` names another colour) and has `once` in a box
+  before the window's name, both drawn by teleportty-wl. A tab is called after what its terminal shows, else
   after the program (`zsh`, `ssh`). Program status (marks, callouts, going to
   the next pane that calls) works as in any pane.
 
