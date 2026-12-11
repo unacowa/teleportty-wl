@@ -12,6 +12,12 @@
 //!   check  ->  "current" | "available VERSION" | "error WHY"
 //!   apply  ->  "installed VERSION" | "current" | "error WHY"
 //!
+//! `check-dev` and `apply-dev` do the same for the development builds: the
+//! newest build of main, kept in the release named `dev` (a prerelease,
+//! which "latest" never is) as `dev.json` and `dev.json.sig`. Its version
+//! is "X.Y.Z-dev.N". Such a version is no release's: what looks for
+//! releases refuses it, so a development build cannot be handed out as one.
+//!
 //! The downloads are done by curl(1). TELEPORTTY_UPDATE_URL and
 //! TELEPORTTY_UPDATE_KEY (both, for tests) name another place and key.
 
@@ -21,6 +27,7 @@ const gpa = std.heap.c_allocator;
 
 const repo = "unacowa/teleportty-wl";
 const latest_url = "https://github.com/" ++ repo ++ "/releases/latest/download/";
+const dev_url = "https://github.com/" ++ repo ++ "/releases/download/dev/";
 const download_prefix = "https://github.com/" ++ repo ++ "/releases/download/";
 /// The release key (Ed25519, the 32 bytes of the public key in base64).
 pub const public_key = "qTbdDNOJX6m9zvjIFWFJ7a77gXN+ATWwltGmH3uk7yo=";
@@ -119,6 +126,17 @@ fn newer(a: [3]u32, b: [3]u32) bool {
     return false;
 }
 
+/// The N of "X.Y.Z-dev.N"; 0 for a release and for a build of one's own
+/// ("X.Y.Z-dev"): with the same X.Y.Z, any published development build is
+/// newer than those. Null: not a version.
+fn devNumber(text: []const u8) ?u32 {
+    const i = std.mem.indexOfScalar(u8, text, '-') orelse return 0;
+    const tail = text[i..];
+    if (std.mem.eql(u8, tail, "-dev")) return 0;
+    if (!std.mem.startsWith(u8, tail, "-dev.")) return null;
+    return std.fmt.parseInt(u32, tail[5..], 10) catch null;
+}
+
 fn verify(message: []const u8, sig_b64: []const u8, key_b64: []const u8) bool {
     const Ed = std.crypto.sign.Ed25519;
     const dec = std.base64.standard.Decoder;
@@ -153,13 +171,21 @@ fn sha256File(path: [:0]const u8, out: *[64]u8) bool {
     return true;
 }
 
-pub fn main(what: []const u8, own_version: []const u8) noreturn {
+pub fn main(what_arg: []const u8, flag: []const u8, own_version: []const u8) noreturn {
+    // (`update apply --dev` by hand is `update apply-dev`)
+    var dev = std.mem.eql(u8, flag, "--dev");
+    var what = what_arg;
+    if (std.mem.endsWith(u8, what, "-dev")) {
+        dev = true;
+        what = what[0 .. what.len - 4];
+    }
     const apply = std.mem.eql(u8, what, "apply");
-    if (!apply and !std.mem.eql(u8, what, "check")) {
-        std.debug.print("usage: teleportty-wl update check|apply\n", .{});
+    if ((!apply and !std.mem.eql(u8, what, "check")) or (flag.len > 0 and !std.mem.eql(u8, flag, "--dev"))) {
+        std.debug.print("usage: teleportty-wl update check|apply [--dev]\n", .{});
         std.process.exit(2);
     }
-    var base: []const u8 = latest_url;
+    const doc: []const u8 = if (dev) "dev.json" else "latest.json";
+    var base: []const u8 = if (dev) dev_url else latest_url;
     var key: []const u8 = public_key;
     var testing = false;
     if (getenv("TELEPORTTY_UPDATE_URL")) |u| if (getenv("TELEPORTTY_UPDATE_KEY")) |k| {
@@ -169,12 +195,12 @@ pub fn main(what: []const u8, own_version: []const u8) noreturn {
     };
 
     var url_buf: [600]u8 = undefined;
-    const manifest = fetch(std.fmt.bufPrint(&url_buf, "{s}latest.json", .{base}) catch fail("address", .{}), null, 65536, testing) orelse fail("no answer for latest.json", .{});
-    const sig = fetch(std.fmt.bufPrint(&url_buf, "{s}latest.json.sig", .{base}) catch fail("address", .{}), null, 4096, testing) orelse fail("no answer for latest.json.sig", .{});
-    if (!verify(manifest, sig, key)) fail("latest.json is not signed by the release key", .{});
+    const manifest = fetch(std.fmt.bufPrint(&url_buf, "{s}{s}", .{ base, doc }) catch fail("address", .{}), null, 65536, testing) orelse fail("no answer for {s}", .{doc});
+    const sig = fetch(std.fmt.bufPrint(&url_buf, "{s}{s}.sig", .{ base, doc }) catch fail("address", .{}), null, 4096, testing) orelse fail("no answer for {s}.sig", .{doc});
+    if (!verify(manifest, sig, key)) fail("{s} is not signed by the release key", .{doc});
 
-    const parsed = std.json.parseFromSlice(std.json.Value, gpa, manifest, .{}) catch fail("latest.json cannot be read", .{});
-    if (parsed.value != .object) fail("latest.json cannot be read", .{});
+    const parsed = std.json.parseFromSlice(std.json.Value, gpa, manifest, .{}) catch fail("{s} cannot be read", .{doc});
+    if (parsed.value != .object) fail("{s} cannot be read", .{doc});
     const o = parsed.value.object;
     const get = struct {
         fn f(obj: std.json.ObjectMap, name: []const u8) []const u8 {
@@ -185,12 +211,21 @@ pub fn main(what: []const u8, own_version: []const u8) noreturn {
     const version = get(o, "version");
     const url = get(o, "url");
     const sum = get(o, "sha256");
-    const theirs = parseVersion(version) orelse fail("latest.json names no version", .{});
+    const theirs = parseVersion(version) orelse fail("{s} names no version", .{doc});
     const ours = parseVersion(own_version) orelse fail("this program has no version", .{});
-    for (version) |ch| {
-        if (!std.ascii.isDigit(ch) and ch != '.') fail("latest.json names no version", .{});
+    var is_newer = newer(theirs, ours);
+    if (dev) {
+        // "X.Y.Z-dev.N" and nothing else; with our X.Y.Z, the higher N.
+        const n = devNumber(version) orelse fail("{s} names no version", .{doc});
+        if (n == 0) fail("{s} names no development build", .{doc});
+        const own_n = devNumber(own_version) orelse 0;
+        if (std.mem.eql(u32, &theirs, &ours)) is_newer = n > own_n;
+    } else {
+        for (version) |ch| {
+            if (!std.ascii.isDigit(ch) and ch != '.') fail("{s} names no version", .{doc});
+        }
     }
-    if (!newer(theirs, ours)) {
+    if (!is_newer) {
         say("current", .{});
         std.process.exit(0);
     }
@@ -199,8 +234,8 @@ pub fn main(what: []const u8, own_version: []const u8) noreturn {
         std.process.exit(0);
     }
 
-    if (sum.len != 64) fail("latest.json names no file", .{});
-    if (!testing and !std.mem.startsWith(u8, url, download_prefix)) fail("latest.json names a file somewhere else", .{});
+    if (sum.len != 64) fail("{s} names no file", .{doc});
+    if (!testing and !std.mem.startsWith(u8, url, if (dev) dev_url else download_prefix)) fail("{s} names a file somewhere else", .{doc});
 
     var exe_buf: [600]u8 = undefined;
     const n = std.c.readlink("/proc/self/exe", &exe_buf, exe_buf.len);

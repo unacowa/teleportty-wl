@@ -45,7 +45,30 @@ teleportty-wl msg update apply    # fetch and replace
 teleportty-wl msg restart         # start again
 ```
 
+### Development builds
+
+Every push to `main` is built and published as the development build, in the
+release named `dev` (a prerelease: the installer and the looking for updates
+never see it). It is installed by a command only:
+
+```sh
+teleportty-wl msg update check --dev   # is there a newer one? (`msg update` then says: dev available X.Y.Z-dev.N)
+teleportty-wl msg update apply --dev   # fetch it and replace the executable
+teleportty-wl msg restart              # start again as it
+```
+
+Nothing looks for development builds by itself, and neither the tab bar nor
+the palette offers one; once one is fetched, the tab bar says `Restart to
+apply` as for a release. Its version is `X.Y.Z-dev.N` (N: the number of
+commits it was built from), and it is signed with the release key as
+`dev.json`. Among builds of the same X.Y.Z a higher N is newer and a release
+is older than any; an older build is never taken. The next release (a higher
+X.Y.Z) is offered to a development build as to any other version, which is
+the way back. To go back to the release of the same X.Y.Z, run the installer
+again.
+
 `[update] check = false` stops the looking. It also does not look when the
 directory of the executable cannot be written (installed by a package), or when
-built without `-Drelease=true` (the version is `X.Y.Z-dev`). The network is
-used by a child process (`teleportty-wl update check|apply`) through curl.
+built by oneself without `-Drelease=true` (the version is `X.Y.Z-dev`). The
+network is used by a child process (`teleportty-wl update check|apply
+[--dev]`) through curl.

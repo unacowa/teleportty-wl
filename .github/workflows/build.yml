@@ -1,4 +1,10 @@
-# Every push to main: does it still build where releases are built?
+# Every push to main: does it still build where releases are built? And what
+# was built is published as the development build: the release named `dev`
+# (a prerelease, so never "latest"), replaced each time. Nothing looks there
+# by itself: `teleportty-wl msg update apply --dev` does.
+#
+# Secret needed in the repository (as for release.yml):
+#   RELEASE_SIGNING_KEY   the release key, as the PEM text of an Ed25519 private key
 name: build
 
 on:
@@ -7,18 +13,70 @@ on:
   pull_request:
 
 permissions:
-  contents: read
+  contents: write   # to replace the release `dev` (a pull request publishes nothing)
+
+concurrency:
+  # (one at a time, in order: the later build is the one that stays)
+  group: build-${{ github.ref }}
+  cancel-in-progress: false
 
 jobs:
   linux:
     runs-on: ubuntu-latest
     container: archlinux:latest
+    env:
+      PUBLISH: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
     steps:
       - name: Build dependencies
         run: |
-          pacman -Syu --noconfirm --needed base-devel git zig rust wlroots0.20 wayland wayland-protocols libxkbcommon pixman fcft tllist curl
+          pacman -Syu --noconfirm --needed base-devel git zig rust wlroots0.20 wayland wayland-protocols libxkbcommon pixman fcft tllist openssl github-cli curl
       - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0   # the number of a development build is the number of commits
+
+      - name: Version
+        run: |
+          git config --global --add safe.directory "$GITHUB_WORKSPACE"
+          core=$(sed -n 's/^const version = "\([0-9.]*\)".*/\1/p' src/main.zig)
+          n=$(git rev-list --count HEAD)
+          test -n "$core" && test "$n" -gt 0
+          echo "DEV=$n" >> "$GITHUB_ENV"
+          echo "VERSION=$core-dev.$n" >> "$GITHUB_ENV"
+
       - name: Build
-        run: zig build -Doptimize=ReleaseSafe -Dcpu=baseline
+        run: zig build -Doptimize=ReleaseSafe -Dcpu=baseline -Ddev="$DEV"
       - name: It starts
-        run: zig-out/bin/teleportty-wl --version
+        run: test "$(zig-out/bin/teleportty-wl --version 2>&1)" = "teleportty-wl $VERSION"
+
+      - name: Sign
+        if: env.PUBLISH == 'true'
+        env:
+          RELEASE_SIGNING_KEY: ${{ secrets.RELEASE_SIGNING_KEY }}
+        run: |
+          umask 077
+          printf '%s\n' "$RELEASE_SIGNING_KEY" > "$RUNNER_TEMP/key.pem"
+          tools/release-files.sh "$VERSION" zig-out/bin/teleportty-wl "$RUNNER_TEMP/key.pem" dist
+          rm -f "$RUNNER_TEMP/key.pem"
+
+      - name: Publish as the development build
+        if: env.PUBLISH == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          # The tag `dev` follows main; the release of that name holds the
+          # newest build only.
+          if gh api "repos/$GITHUB_REPOSITORY/git/refs/tags/dev" >/dev/null 2>&1; then
+            gh api -X PATCH "repos/$GITHUB_REPOSITORY/git/refs/tags/dev" -f sha="$GITHUB_SHA" -F force=true >/dev/null
+          else
+            gh api -X POST "repos/$GITHUB_REPOSITORY/git/refs" -f ref=refs/tags/dev -f sha="$GITHUB_SHA" >/dev/null
+          fi
+          notes="The newest build of main ($VERSION, $GITHUB_SHA), replaced at every push. Not a release: \`teleportty-wl msg update apply --dev\` installs it, and nothing offers it by itself."
+          if gh release view dev >/dev/null 2>&1; then
+            gh release edit dev --prerelease --latest=false --title "dev ($VERSION)" --notes "$notes"
+          else
+            gh release create dev --prerelease --latest=false --title "dev ($VERSION)" --notes "$notes"
+          fi
+          # (the executable first: a dev.json that names a file not yet
+          # there is refused by its checksum, never installed)
+          gh release upload dev dist/teleportty-wl-x86_64-linux --clobber
+          gh release upload dev dist/dev.json dist/dev.json.sig --clobber

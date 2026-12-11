@@ -55,8 +55,11 @@ pub fn build(b: *std.Build) void {
 
     // -Drelease: the version as it is (a build without it is "X.Y.Z-dev"
     // and never looks for updates).
+    // -Ddev=N: a development build that is published, "X.Y.Z-dev.N" (N: the
+    // number of commits it was built from, so a later one has a higher N).
     const options = b.addOptions();
     options.addOption(bool, "release", b.option(bool, "release", "a build for a release") orelse false);
+    options.addOption(u32, "dev", b.option(u32, "dev", "the number of a published development build") orelse 0);
 
     const exe = b.addExecutable(.{
         .name = "teleportty-wl",

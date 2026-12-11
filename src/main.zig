@@ -63,7 +63,7 @@ const btn_middle = 0x112;
 const btn_left = 0x110;
 const bar_height = 28;
 /// The button at the right end of the tab bar (opens the palette).
-const version = "0.1.17" ++ (if (@import("build_options").release) "" else "-dev");
+const version = "0.1.17" ++ (if (@import("build_options").release) "" else if (@import("build_options").dev > 0) std.fmt.comptimePrint("-dev.{d}", .{@import("build_options").dev}) else "-dev");
 const bar_button = 34;
 /// The "+" after the last tab, and the "x" at the right end of a tab.
 const bar_plus = 30;
@@ -178,7 +178,7 @@ pub fn main(init: std.process.Init) anyerror!void {
     // The relay side of sharing: a child of a running teleportty, nothing
     // of the compositor runs in it.
     if (argv.len == 3 and std.mem.eql(u8, std.mem.span(argv[1]), "sync")) relay.main(argv[2]);
-    if (argv.len == 3 and std.mem.eql(u8, std.mem.span(argv[1]), "update")) update.main(std.mem.span(argv[2]), version);
+    if ((argv.len == 3 or argv.len == 4) and std.mem.eql(u8, std.mem.span(argv[1]), "update")) update.main(std.mem.span(argv[2]), if (argv.len == 4) std.mem.span(argv[3]) else "", version);
     // The palette, in the terminal the running teleportty-wl has opened for it.
     // A pane's program, started by foot: see tty.zig.
     if (argv.len >= 4 and std.mem.eql(u8, std.mem.span(argv[1]), "pane")) {
@@ -1805,6 +1805,12 @@ const Server = struct {
     update_version_len: usize = 0,
     update_error: [160]u8 = undefined,
     update_error_len: usize = 0,
+    /// The updater that runs was asked for the development builds
+    /// (`msg update check|apply --dev`), and what the last such one found:
+    /// said by `msg update` only, never in the tab bar or the palette.
+    update_dev: bool = false,
+    dev_found: [40]u8 = undefined,
+    dev_found_len: usize = 0,
     /// Start again once everything is put away (after an update).
     restart: bool = false,
     /// The next window that comes is for the list of windows.
@@ -4805,10 +4811,24 @@ const Server = struct {
         return 0;
     }
 
+    /// WHAT: check, apply; check-dev, apply-dev for the development builds.
     fn updateRun(server: *Server, what: [*:0]const u8) void {
         if (server.updater != null or server.leaving) return;
         server.update_error_len = 0;
+        server.update_dev = std.mem.endsWith(u8, std.mem.span(what), "-dev");
+        if (server.update_dev) server.dev_found_len = 0;
         server.updater = syncmod.Sync.start(server.wl_server.getEventLoop(), "update", what, server, onUpdateLine, onUpdateGone) catch null;
+    }
+
+    /// "1.2.3", or "1.2.3-dev.45" of a development build.
+    fn versionText(v: []const u8) bool {
+        if (v.len == 0) return false;
+        const core = v[0 .. std.mem.indexOf(u8, v, "-dev.") orelse v.len];
+        const n = if (core.len < v.len) v[core.len + 5 ..] else "1";
+        if (core.len == 0 or n.len == 0) return false;
+        for (core) |ch| if (!std.ascii.isDigit(ch) and ch != '.') return false;
+        for (n) |ch| if (!std.ascii.isDigit(ch)) return false;
+        return true;
     }
 
     fn onUpdateGone(ctx: *anyopaque) void {
@@ -4830,9 +4850,18 @@ const Server = struct {
             log.info("update: {s}", .{rest});
             return;
         }
+        if (server.update_dev and !std.mem.eql(u8, word, "installed")) {
+            // A development build is known of, or there is none newer:
+            // for `msg update` to say. Nothing offers it by itself.
+            if (std.mem.eql(u8, word, "available") and !versionText(rest)) return;
+            const n = @min(line.len, server.dev_found.len);
+            @memcpy(server.dev_found[0..n], line[0..n]);
+            server.dev_found_len = n;
+            return;
+        }
         const state: @TypeOf(server.update_state) = if (std.mem.eql(u8, word, "available")) .available else if (std.mem.eql(u8, word, "installed")) .installed else return;
         if (rest.len == 0 or rest.len > server.update_version.len) return;
-        for (rest) |ch| if (!std.ascii.isDigit(ch) and ch != '.') return;
+        if (!versionText(rest)) return;
         @memcpy(server.update_version[0..rest.len], rest);
         server.update_version_len = rest.len;
         server.update_state = state;
@@ -6823,6 +6852,7 @@ const Server = struct {
             out.print("version\t{s}\n", .{version});
             out.print("checks\t{s}\n", .{if (server.updatesOn()) "on" else "off"});
             out.print("update\t{s}\t{s}\n", .{ @tagName(server.update_state), server.update_version[0..server.update_version_len] });
+            if (server.dev_found_len > 0) out.print("dev\t{s}\n", .{server.dev_found[0..server.dev_found_len]});
             if (server.updater != null) out.print("busy\n", .{});
             if (server.update_error_len > 0) out.print("error\t{s}\n", .{server.update_error[0..server.update_error_len]});
             return;
@@ -6832,6 +6862,13 @@ const Server = struct {
             if (line[7] == 'a' and server.update_state != .available) return out.print("error: no newer release is known (update check)\n", .{});
             server.updateRun(if (line[7] == 'a') "apply" else "check");
             return out.print("ok\n", .{});
+        }
+        if (std.mem.eql(u8, line, "update check --dev") or std.mem.eql(u8, line, "update apply --dev")) {
+            // The newest build of main, for who asks by this command: it
+            // is looked for and offered nowhere else.
+            if (server.updater != null) return out.print("error: busy\n", .{});
+            server.updateRun(if (line[7] == 'a') "apply-dev" else "check-dev");
+            return out.print("ok: `teleportty-wl msg update` says what came of it\n", .{});
         }
         if (std.mem.eql(u8, line, "restart") or std.mem.eql(u8, line, "restart --force")) {
             if (line.len == 7 and server.askFirst("restart --force")) return out.print("asked: {d} one-time terminal(s) would end (restart --force does not ask)\n", .{server.onceCount()});
