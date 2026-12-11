@@ -62,6 +62,9 @@ fn getenv(name: [*:0]const u8) ?[]const u8 {
 const btn_middle = 0x112;
 const btn_left = 0x110;
 const bar_height = 28;
+/// How far apart the windows stand in the space they share: more than any
+/// window is wide, and than its ground (16384).
+const window_spacing = 32768;
 /// The button at the right end of the tab bar (opens the palette).
 const version = "0.1.18" ++ (if (@import("build_options").release) "" else if (@import("build_options").dev > 0) std.fmt.comptimePrint("-dev.{d}", .{@import("build_options").dev}) else "-dev");
 const bar_button = 34;
@@ -1726,6 +1729,9 @@ const Server = struct {
 
     virtual_keyboard_mgr: *wlr.VirtualKeyboardManagerV1,
     new_virtual_keyboard: wl.Listener(*wlr.VirtualKeyboardV1) = .init(newVirtualKeyboard),
+    /// Where the next window stands in the space the windows share (see
+    /// createWindow); a place is not used twice.
+    next_place_x: i32 = 0,
     /// Above every pane: input-method popups.
     overlay: *wlr.SceneTree,
     ime: Ime = undefined,
@@ -2289,7 +2295,13 @@ const Server = struct {
             wlr_output.wlSetAppId("teleportty-wl");
         }
 
-        const layout_output = try server.output_layout.addAuto(wlr_output);
+        // Each window has a place of its own in the one space they share,
+        // far from every other: what a window draws past its edge (the
+        // ground below, the lines at the panes' edges) then falls on
+        // nothing. Side by side, the ground of a window lay over the last
+        // pixels of the window before it and made them transparent.
+        const layout_output = try server.output_layout.add(wlr_output, server.next_place_x, 0);
+        server.next_place_x +|= window_spacing;
         const scene_output = try server.scene.createSceneOutput(wlr_output);
         server.scene_output_layout.addOutput(layout_output, scene_output);
         window.x = layout_output.x;
@@ -3126,7 +3138,7 @@ const Server = struct {
         window.height = h;
         window.bg.setSize(w, h);
         window.bg.node.setEnabled(window.listing);
-        // Outputs sit side by side in one coordinate space; closing one moves the rest.
+        // (where it stands in the space the windows share)
         var where: wlr.Box = undefined;
         server.output_layout.getBox(window.wlr_output, &where);
         window.x = where.x;
