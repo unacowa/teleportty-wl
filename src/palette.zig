@@ -185,6 +185,11 @@ fn onceQuestion(what: []const u8) []const u8 {
     return fmt("{s} and end {d} one-time terminal{s}? (sessions keep running)", .{ what, n_once, if (n_once == 1) "" else "s" });
 }
 
+/// What a one-time window is called in a list: its name, if it has one.
+fn onceTitle(name: []const u8) []const u8 {
+    return if (name.len > 0) name else "one-time window";
+}
+
 /// What a pane is called: its session, or for a one-time terminal (`~N`)
 /// what its terminal shows.
 fn paneName(session: []const u8, title: []const u8) []const u8 {
@@ -346,12 +351,18 @@ fn load() bool {
 
     if (list_mode) {
         add(.{ .kind = .action, .title = "New window...", .detail = "one terminal on this machine", .cmd = "new-window", .ask = "Name of the new window (empty: window N)", .ask_empty = true });
+        // (no name is asked: it is not kept, and can be named later)
+        add(.{ .kind = .action, .title = "New one-time window", .detail = "no session: what runs in it ends when it closes", .alias = "once temporary", .cmd = "new-window --once" });
         for (windows.items) |w| {
             if (w.open) {
                 if (w.rest.len > 0) continue; // the one the list is in
                 var n: usize = 0;
                 for (panes.items) |p| {
                     if (std.mem.eql(u8, p.window_id, w.id)) n += 1;
+                }
+                if (w.once) {
+                    add(.{ .kind = .window, .title = onceTitle(w.name), .detail = fmt("one-time · open here · {d} terminal{s}", .{ n, if (n == 1) "" else "s" }), .cmd = fmt("window {d}", .{w.n}) });
+                    continue;
                 }
                 const t = takes(w, orphans_own);
                 if (t) orphans_own = false;
@@ -386,7 +397,7 @@ fn load() bool {
     add(.{ .kind = .action, .title = "Zoom pane", .detail = "on / off", .alias = "maximize unzoom", .cmd = "zoom" });
     add(.{ .kind = .action, .title = "Close tab", .detail = if (here_once) "ends what runs in it" else "ends its sessions", .cmd = "close-tab" });
     add(.{ .kind = .action, .title = "New window...", .cmd = "new-window", .ask = "Name of the new window (empty: window N)", .ask_empty = true });
-    add(.{ .kind = .action, .title = "New one-time window...", .detail = "no session behind it: what runs in it ends when it closes", .alias = "once temporary", .cmd = "new-window --once", .ask = "Name of the one-time window (empty: window N)", .ask_empty = true });
+    add(.{ .kind = .action, .title = "New one-time window...", .detail = "no session behind it: what runs in it ends when it closes", .alias = "once temporary", .cmd = "new-window --once", .ask = "Name of the one-time window (empty: none)", .ask_empty = true });
     add(.{ .kind = .action, .title = "Rename this window...", .cmd = "rename-window", .ask = "New name" });
     add(.{ .kind = .action, .title = "Rename this tab...", .cmd = "rename-tab", .ask = "Name of the tab (empty: what its terminal shows)", .ask_empty = true });
     if (here_once) {
@@ -471,7 +482,7 @@ fn load() bool {
             if (t) orphans_own = false;
             add(.{
                 .kind = .window,
-                .title = w.name,
+                .title = if (w.once) onceTitle(w.name) else w.name,
                 .detail = fmt("go to {s}window · {s}{s}{s}", .{ if (w.once) "one-time " else "", held.items, if (t) " · + " else "", if (t) orphans_text else "" }),
                 .hint = ago(w.at),
                 .cmd = if (t) orphans_cmd else fmt("window {d}", .{w.n}),

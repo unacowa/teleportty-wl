@@ -15,7 +15,8 @@ teleportty-wl --list          # the workspaces of this machine, and their window
 
 - **The list of windows**: at start, the list of the workspace's windows is
   shown first. `New window...` is at the top (asks for a name; empty gives
-  `window N`), then one line per window. Typing narrows it, Up/Down chooses,
+  `window N`), then `New one-time window` ([below](#one-time-windows)), then
+  one line per window. Typing narrows it, Up/Down chooses,
   Enter opens. The chosen window opens in the window that showed the list. Esc
   closes the list and that window with it (and quits if there is no other
   window). With no saved window, no list is shown and a new window opens.
@@ -47,8 +48,12 @@ teleportty-wl --once                       # one more window, in the workspace t
 teleportty-wl msg new-window --once [NAME]
 ```
 
-The palette has `New one-time window...`; a key can be given to the action
-`new_once_window`. Started while nothing runs, `--once` shows no list: only
+The palette has `New one-time window...`, and the list of windows at start
+has `New one-time window` as its second line: chosen there, the window of the
+list becomes the one-time window, with no question. A key can be given to the
+action `new_once_window`. A one-time window has a name only if one is given
+(`Rename this window...`, or NAME above); without one the tab bar shows the
+`once` box alone. Started while nothing runs, `--once` shows no list: only
 that window (with `[start] windows = "restore"`, the windows of last time
 come back beside it).
 

@@ -63,7 +63,7 @@ const btn_middle = 0x112;
 const btn_left = 0x110;
 const bar_height = 28;
 /// The button at the right end of the tab bar (opens the palette).
-const version = "0.1.16" ++ (if (@import("build_options").release) "" else "-dev");
+const version = "0.1.17" ++ (if (@import("build_options").release) "" else "-dev");
 const bar_button = 34;
 /// The "+" after the last tab, and the "x" at the right end of a tab.
 const bar_plus = 30;
@@ -2320,7 +2320,8 @@ const Server = struct {
         }
         if (window.name_len == 0 and server.pending_name_len > 0) window.setName(server.pending_name[0..server.pending_name_len]);
         server.pending_name_len = 0;
-        if (window.name_len == 0) server.nameAnew(window);
+        // (a one-time window has a name only if it was given one)
+        if (window.name_len == 0 and !window.once) server.nameAnew(window);
         if (server.moving) |tab| {
             server.moving = null;
             if (!window.once) server.moveTab(tab, window);
@@ -3412,7 +3413,7 @@ const Server = struct {
             const once_font = if (window.once) server.loadKeyFont() else null;
             const box_w = if (once_font) |kf| kf.measure("once", bw).width + 2 * px(4, scale) else 0;
             const box_gap = if (box_w > 0) px(6, scale) else 0;
-            const named = m.bytes == window.name_len and used + pad + box_w + box_gap + m.width + pad <= right;
+            const named = window.name_len > 0 and m.bytes == window.name_len and used + pad + box_w + box_gap + m.width + pad <= right;
             const boxed = box_w > 0 and (named or used + pad + box_w + pad <= right);
             // The palette's button, with its key where the tabs and the
             // window's name leave room for it.
@@ -5843,9 +5844,19 @@ const Server = struct {
     }
 
     /// A one-time window: one terminal on this machine with no session
-    /// behind it. Always a window of its own (the window of the list stays
-    /// what it is: it is for the workspace's windows).
+    /// behind it. NAME may be empty (it has none then). Asked for where the
+    /// list of windows is shown, it is that window, as any other choice.
     fn newOnceWindow(server: *Server, name: []const u8) bool {
+        if (server.listingWindow()) |w| {
+            // (it stays `dropped`: none of the workspace's)
+            w.listing = false;
+            w.once = true;
+            w.setName(name);
+            server.newTab(w, hostname, null) catch |err| log.err("new one-time window: {}", .{err});
+            server.current = w;
+            server.arrange(w);
+            return true;
+        }
         const before = server.windows.items.len;
         server.setPendingName(name);
         server.pending_once = true;
